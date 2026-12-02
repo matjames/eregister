@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.py[cod]
+data/reports/
+data/Master_facility/
+data/*.db
+data/*.log
+
+.env*
+!.env.example
+data/bounderies/
+templates/reference/
