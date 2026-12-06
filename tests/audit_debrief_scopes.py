@@ -57,13 +57,27 @@ def main():
         if not selected[-1]["rows"]:
             raise AssertionError(f"No latest data for {level} {region} {district}")
 
+        boundaries, boundary_metadata = app.database_administrative_boundaries(
+            heatmap_selected[-1]["rows"]
+        )
         presentation = Presentation(BytesIO(make_debrief(
             level, region, district, heatmap_selected, national_rows, logo, target,
             heatmap_bundles=heatmap_selected, comparison_bundles=selected,
-            followups=followups)))
+            followups=followups, administrative_boundaries=boundaries,
+            boundary_metadata=boundary_metadata)))
         text = "\n".join(shape.text for slide in presentation.slides
                          for shape in slide.shapes if shape.has_text_frame)
         scope_label = region if level == "region" else district
+        map_slides = [
+            slide for slide in presentation.slides
+            if any(
+                shape.has_text_frame and "Submission-Grade Choropleth" in shape.text
+                for shape in slide.shapes
+            )
+        ]
+        if len(map_slides) != 1 or not any(
+                shape.shape_type == MSO_SHAPE_TYPE.PICTURE for shape in map_slides[0].shapes):
+            raise AssertionError(f"Scoped choropleth is missing from {level} debrief: {scope_label}")
         if scope_label not in text:
             raise AssertionError(f"Scope label missing from {level} debrief: {scope_label}")
         if "proxy" in text.casefold():

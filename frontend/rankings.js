@@ -30,7 +30,7 @@
   `;
   document.head.appendChild(style);
 
-  let rows = [], target = 0.8, loaded = false, rankedRows = [], currentMetric = 'active_share';
+  let rows = [], sharedRows = null, sharedWindowEnd = '', target = 0.8, loaded = false, rankedRows = [], currentMetric = 'active_share';
   let selectedScope = 'national';
 
   function populate(select, values, allLabel, previous='') {
@@ -183,7 +183,7 @@
     selectedScope=scope;currentMetric=metric;rankedRows=entries;
     const titles={national:'National ranking by region',region:`District ranking${$('#rankRegion').value?` | ${$('#rankRegion').value}`:''}`,district:`Facility ranking${$('#rankDistrict').value?` | ${$('#rankDistrict').value}`:''}`,facility:'Facility ranking across selected area'};
     $('#rankVisualTitle').textContent=titles[scope];
-    $('#rankVisualSubtitle').textContent=`${labels.get(metric)} | Latest report: ${$('#period')?.textContent?.replace('Reporting window - ','')||'current window'} | ${$('#rankOrder').value==='high'?'Highest':'Lowest'} values first.`;
+    $('#rankVisualSubtitle').textContent=`${labels.get(metric)} | Reporting window: ${$('#period')?.textContent?.replace('Reporting window | ','')||'current window'} | ${$('#rankOrder').value==='high'?'Highest':'Lowest'} values first.`;
     $('#rankMetricHelp').textContent=[...groupMetrics,...facilityMetrics].find(item=>item[0]===metric)?.[2]||'';
     renderKpis(entries,metric,result.candidateCount);renderChart(entries,metric,result.message);renderTable(entries,metric);renderDrillButtons();
   }
@@ -192,7 +192,7 @@
     $('#rankVisualTitle').textContent='Loading current report rankings';
     return Promise.all([fetch('/api/data'),fetch('/api/targets')]).then(async([reportResponse,targetResponse])=>{
       if(!reportResponse.ok)throw new Error('Could not load the latest report for rankings.');
-      const data=await reportResponse.json();rows=(data.latest?.rows||[]).map(row=>({...row,rate:row.rate==null?null:Number(row.rate)}));
+      const data=await reportResponse.json();sharedRows=sharedRows||data.latest?.rows||[];sharedWindowEnd=sharedWindowEnd||data.latest?.window_end||'';rows=sharedRows.map(row=>({...row,rate:row.rate==null?null:Number(row.rate)}));
       if(targetResponse.ok){const settings=await targetResponse.json();target=Number(settings.daily_recording_rate_target)||.8}
       loaded=true;syncSelectors();syncMetrics(true);render();
     }).catch(error=>{$('#rankTableRows').innerHTML=`<tr><td colspan="8" class="empty">${esc(error.message)}</td></tr>`;$('#rankVisualTitle').textContent='Ranking data unavailable';});
@@ -216,16 +216,33 @@
   function drill(event) {
     const button=event.target.closest('[data-region],[data-district],[data-facility]');if(!button)return;
     if(button.dataset.facility){document.querySelector('.nav[data-view="facilities"]')?.click();setTimeout(()=>{const search=document.querySelector('.search2');if(search){search.value=button.dataset.facility;search.dispatchEvent(new Event('input',{bubbles:true}))}},50);return}
-    if(button.dataset.district){$('#rankScope').value='district';syncSelectors();$('#rankRegion').value=button.dataset.region;syncSelectors();$('#rankDistrict').value=button.dataset.district;syncMetrics(true);$('#rankOrder').value='low';render();return}
-    $('#rankScope').value='region';syncSelectors();$('#rankRegion').value=button.dataset.region;syncSelectors();syncMetrics(true);$('#rankOrder').value='high';render();
+    if(button.dataset.district){$('#rankScope').value='district';syncSelectors();$('#rankRegion').value=button.dataset.region;syncSelectors();$('#rankDistrict').value=button.dataset.district;syncMetrics(true);$('#rankOrder').value='low';shareRankArea();render();return}
+    $('#rankScope').value='region';syncSelectors();$('#rankRegion').value=button.dataset.region;syncSelectors();syncMetrics(true);$('#rankOrder').value='high';shareRankArea();render();
   }
+  function shareRankArea(){document.dispatchEvent(new CustomEvent('statgate:rank-area-change',{detail:{region:$('#rankRegion').value,district:$('#rankDistrict').value}}))}
   $('#rankScope').addEventListener('change',()=>{syncSelectors();syncMetrics(true);$('#rankOrder').value=['district','facility'].includes($('#rankScope').value)?'low':'high';render()});
-  $('#rankRegion').addEventListener('change',()=>{syncSelectors();render()});
-  $('#rankDistrict').addEventListener('change',render);
+  $('#rankRegion').addEventListener('change',()=>{syncSelectors();shareRankArea();render()});
+  $('#rankDistrict').addEventListener('change',()=>{shareRankArea();render()});
   $('#rankMetric').addEventListener('change',render);
   $('#rankOrder').addEventListener('change',render);
   $('#rankDownloadCsv').addEventListener('click',downloadCsv);$('#rankDownloadSvg').addEventListener('click',downloadSvg);$('#rankDownloadPng').addEventListener('click',downloadPng);$('#rankTableRows').addEventListener('click',drill);
   document.addEventListener('statgate:view-changed',event=>{if(event.detail==='rankings')loadData()});
+  document.addEventListener('statgate:report-window-changed',event=>{
+    sharedWindowEnd=event.detail.window_end||'';
+    sharedRows=event.detail.all_rows||event.detail.rows||[];
+    rows=(event.detail.rows||sharedRows).map(row=>({...row,rate:row.rate==null?null:Number(row.rate)}));
+    if(loaded){syncSelectors();render()}
+  });
+  document.addEventListener('statgate:shared-area-changed',event=>{
+    sharedRows=event.detail.rows||sharedRows||[];
+    const region=event.detail.region||'',district=event.detail.district||'';
+    rows=sharedRows.filter(row=>(!region||row.region===region)&&(!district||row.district===district)).map(row=>({...row,rate:row.rate==null?null:Number(row.rate)}));
+    const regionSelect=$('#rankRegion'),districtSelect=$('#rankDistrict');
+    if(regionSelect)regionSelect.value=region;
+    syncSelectors();
+    if(districtSelect)districtSelect.value=district;
+    if(loaded)render();
+  });
   document.addEventListener('statgate:targets-updated',()=>{loaded=false;loadData()});
   window.addEventListener('statgate:data-updated',()=>{loaded=false;if($('#view-rankings')?.classList.contains('active'))loadData()});
 })();

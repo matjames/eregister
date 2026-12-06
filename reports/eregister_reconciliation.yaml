@@ -1,0 +1,41 @@
+{
+  "id": "eregister_reconciliation",
+  "title": "Data reconciliation",
+  "description": "Operational audit from the latest available eRegister report and facility reference data.",
+  "filters": {"reporting_window": "latest_uploaded_report", "region": "all_regions", "district": "all_districts"},
+  "methodology": {
+    "no_data": "Keep unavailable source values null and display them as No data. Zero is reserved for an observed zero.",
+    "active_share": "Active facilities / assessed facilities",
+    "median_daily_rate": "Median of non-null facility daily recording rates",
+    "facility_match": "Match eRegister facility rows to the master facility reference using existing facility map matching rules.",
+    "external_sources": "DHIS2/SMS, tablet inventory, and clinical output tables are ready, but values remain No data until source rows are imported."
+  },
+  "kpis": [
+    {"id": "total_facilities", "label": "Facilities assessed", "value": "total_facilities"},
+    {"id": "mapped_facilities", "label": "Facilities mapped to master list", "value": "mapped_facilities"},
+    {"id": "active_share", "label": "Active facility rate", "numerator": "active", "denominator": "total_facilities", "target": 0.8, "bands": [{"id": "red", "lt": 0.6}, {"id": "amber", "gte": 0.6, "lt": 0.8}, {"id": "green", "gte": 0.8}]},
+    {"id": "active_rate_variance", "label": "Active rate vs target", "value": "active_rate_variance", "format": "points"},
+    {"id": "median_daily_rate", "label": "Median daily recording rate", "value": "median_daily_rate", "format": "percent"},
+    {"id": "clients_per_recorded_day", "label": "Clients per recorded day", "value": "clients_per_recorded_day"},
+    {"id": "priority_facilities", "label": "Facilities needing follow-up", "value": "flagged"},
+    {"id": "unmatched_facilities", "label": "Facilities needing map cleanup", "value": "unmatched_facilities"},
+    {"id": "missing_coordinates", "label": "Master facilities missing coordinates", "value": "missing_coordinates"},
+    {"id": "capture_variance", "label": "DHIS2 / SMS variance", "value": "capture_variance"},
+    {"id": "tablet_accountability", "label": "Tablet accountability rate", "value": "tablet_accountability", "format": "percent"}
+  ],
+  "tables": [
+    {"id": "district_summary", "title": "District utilization and data-quality summary", "subtitle_note": "Select a district name to filter every view to its region and district. Active share is status-based. Median daily rate uses facilities with a reported rate only. Clients per recorded day uses only facilities where both client totals and active days are known. Map cleanup counts include unresolved eRegister matches; missing coordinates counts refer to master-list records. Tablet variance is Tablets issued minus Active syncing, Returned/In-store, and Damaged/Lost. Asset values remain No data until a complete facility-window inventory is available.", "columns": ["region", "district", "facilities", "active", "active_share", "flagged", "median_rate", "active_days", "clients", "clients_per_recorded_day", "map_cleanup_facilities", "missing_coordinates", "tablets_issued", "accounted_tablets", "asset_variance", "asset_status"]},
+    {"id": "facility_effort", "title": "Facility recording effort", "subtitle_note": "Click any column heading to sort. The imported workbook contains window totals and distinct active recording days, so average clients per recorded day can be calculated. It does not contain daily encounter counts or clerk identifiers. Peak-day clients and bulk-entry patterns therefore remain No data and are not inferred.", "columns": ["facility", "region", "district", "active_days", "clients", "clients_per_recorded_day", "peak_daily_clients", "capture_pattern"]},
+    {"id": "source_comparison", "title": "eRegister vs. DHIS2 / weekly SMS", "subtitle_note": "Variance is aggregate reported clients minus eRegister clients. DHIS2 facility totals are compared only when every eRegister facility in the district has a unique master-list identifier and source value. Partial comparisons are labeled and do not receive a variance. Positive values can indicate delayed point-of-care capture or sync lag; they do not prove the cause.", "columns": ["region", "district", "source", "eregister_active_days", "eregister_clients", "aggregate_reported_clients", "variance", "sync_lag_status"]},
+    {"id": "dropoff_followup", "title": "Drop-off and non-reporting follow-up", "subtitle_note": "Root causes are user-entered operational classifications for At risk, Silent, or Dropped off facilities. Each update is audit logged.", "columns": ["facility", "district", "region", "status", "root_cause"], "root_cause_values": ["Hardware/Tablet Fault", "Power/Solar Failure", "Network/Sync Issue", "Staff Transfer/Attrition", "Reverted to Paper", "Uninvestigated"]},
+    {"id": "source_reconciliation", "title": "Additional source availability", "subtitle_note": "DHIS2/HMIS 105, weekly SMS, tablet inventory, and clinical output data have not been imported. Values are No data, not zero. Clinical indicators are matched by facility_uid and reporting window while retaining every eRegister facility row; incomplete source coverage is labeled Partial source coverage.", "columns": ["source", "metric", "value", "status"], "join_rule": "LEFT JOIN by facility_uid and reporting_window when source tables become available."}
+  ],
+  "queries": {
+    "dhis2_clients_by_facility": "SELECT facility_uid, reported_clients FROM statgate_secondary_client_reports WHERE reporting_window_end = :window_end AND source_system = 'dhis2_hmis105'",
+    "weekly_sms_clients_by_district": "SELECT region, district, reported_clients FROM statgate_weekly_sms_districts WHERE reporting_window_end = :window_end",
+    "tablet_inventory_by_facility": "SELECT facility_uid, tablets_issued, active_syncing, returned_in_store, damaged_or_lost FROM statgate_tablet_inventory WHERE reporting_window_end = :window_end",
+    "clinical_outputs_by_facility": "SELECT facility_uid, opd_attendance, malaria_rdt_tests, malaria_rdt_positive, anc_first_visits FROM statgate_clinical_outputs WHERE reporting_window_end = :window_end"
+  },
+  "exports": ["csv"],
+  "audit": "Log report access and edits through the existing audit log."
+}

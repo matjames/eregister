@@ -1,4 +1,7 @@
 .env
 __pycache__/
 *.py[cod]
-data/statgate-preview.db
+data/reports/
+data/Master_facility/
+data/*.db
+data/*.log

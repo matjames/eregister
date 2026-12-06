@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import calendar
 import hashlib
 import json
 import math
@@ -22,12 +23,47 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
+from admin_boundaries import (
+    BOUNDARY_CAVEAT,
+    BOUNDARY_DOWNLOAD_URL,
+    BOUNDARY_LICENSE,
+    BOUNDARY_LICENSE_URL,
+    BOUNDARY_PUBLISHER,
+    BOUNDARY_REVIEWED,
+    BOUNDARY_SOURCE_NAME,
+    BOUNDARY_SOURCE_URL,
+    BOUNDARY_VINTAGE,
+    UGANDA_BOUNDARY_CAVEAT,
+    UGANDA_BOUNDARY_LICENSE,
+    UGANDA_BOUNDARY_LICENSE_URL,
+    UGANDA_BOUNDARY_PUBLISHER,
+    UGANDA_BOUNDARY_REVIEWED,
+    UGANDA_BOUNDARY_SOURCE_NAME,
+    UGANDA_BOUNDARY_SOURCE_URL,
+    UGANDA_BOUNDARY_VINTAGE,
+    decode_feature,
+    encode_feature,
+    parse_boundary_archive,
+    parse_uganda_census_boundary_archive,
+    scope_boundary_layers,
+)
 from debrief import make_debrief, summary as debrief_summary
+from choropleth import (
+    MAP_TARGET,
+    build_choropleth_payload,
+    choropleth_csv,
+    choropleth_facilities_csv,
+    choropleth_html,
+    choropleth_png,
+    rate_as_fraction,
+)
 from facility_map import (
     MASTER_FACILITY_FILE,
     build_facility_map,
+    build_facility_map_png,
     load_master_facilities,
     match_eregister_facilities,
+    normalize_facility_key,
     unresolved_facilities_csv,
 )
 from preview import preview_html
@@ -46,6 +82,19 @@ if (ROOT / ".env").exists():
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 PREVIEW_DB = ROOT / "data" / "statgate-preview.db"
+PG_SCHEMAS = (
+    "statgate_reports",
+    "statgate_identity",
+    "statgate_operations",
+    "statgate_reference",
+    "statgate_audit",
+)
+MASTER_FACILITY_COLUMNS = (
+    "nhfr_identifier", "dhis2_id", "facility_name", "short_name", "level", "ownership",
+    "authority", "operational_status", "reporting_status", "region", "district", "subcounty",
+    "parish", "village", "landmark", "bed_capacity", "latitude", "longitude", "opening_date",
+    "created_at", "last_updated",
+)
 try:
     import psycopg
     from psycopg.rows import dict_row
@@ -58,7 +107,9 @@ def db():
     if DATABASE_URL:
         if psycopg is None:
             raise RuntimeError("PostgreSQL driver missing. Install with: python -m pip install -r backend/requirements.txt")
-        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        con = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        set_pg_search_path(con)
+        return con
 
     class ClosingConnection(sqlite3.Connection):
         def __exit__(self, exc_type, exc_value, traceback):
@@ -73,13 +124,96 @@ def db():
     return con
 
 
+def set_pg_search_path(con, first_schema="statgate_reports"):
+    if not DATABASE_URL:
+        return
+    schemas = [first_schema] + [schema for schema in PG_SCHEMAS if schema != first_schema]
+    con.execute("SET search_path TO " + ", ".join(schemas))
+
+
+PG_TABLE_SCHEMAS = {
+    "statgate_reports": "statgate_reports",
+    "statgate_facilities": "statgate_reports",
+    "statgate_facility_rows": "statgate_reports",
+    "statgate_report_files": "statgate_reports",
+    "statgate_report_permissions": "statgate_reports",
+    "statgate_report_sources": "statgate_reports",
+    "statgate_report_source_rows": "statgate_reports",
+    "statgate_targets": "statgate_operations",
+    "statgate_followup_actions": "statgate_operations",
+    "statgate_dropoff_causes": "statgate_operations",
+    "statgate_secondary_client_reports": "statgate_operations",
+    "statgate_weekly_sms_districts": "statgate_operations",
+    "statgate_tablet_inventory": "statgate_operations",
+    "statgate_clinical_outputs": "statgate_operations",
+    "statgate_users": "statgate_identity",
+    "statgate_roles": "statgate_identity",
+    "statgate_user_roles": "statgate_identity",
+    "statgate_user_groups": "statgate_identity",
+    "statgate_user_group_members": "statgate_identity",
+    "statgate_org_units": "statgate_identity",
+    "statgate_user_org_unit_scopes": "statgate_identity",
+    "statgate_user_dimension_restrictions": "statgate_identity",
+    "statgate_sessions": "statgate_identity",
+    "statgate_audit_log": "statgate_audit",
+    "statgate_master_facilities": "statgate_reference",
+    "statgate_reference_files": "statgate_reference",
+    "statgate_boundary_sources": "statgate_reference",
+    "statgate_administrative_boundaries": "statgate_reference",
+}
+
+
+def prepare_postgres_schemas(con):
+    if not DATABASE_URL:
+        return
+    for schema in PG_SCHEMAS:
+        con.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        con.execute(f"REVOKE ALL ON SCHEMA {schema} FROM PUBLIC")
+        con.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM PUBLIC")
+        con.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} REVOKE ALL ON TABLES FROM PUBLIC")
+
+    public_tables = {
+        row["table_name"]
+        for row in con.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema='public' AND table_type='BASE TABLE'"
+        )
+    }
+    for table, schema in PG_TABLE_SCHEMAS.items():
+        if table not in public_tables:
+            continue
+        already_moved = con.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=%s AND table_name=%s",
+            (schema, table),
+        ).fetchone()
+        if already_moved:
+            raise RuntimeError(
+                f"Both public.{table} and {schema}.{table} exist; resolve this duplicate before migration."
+            )
+        con.execute(f"ALTER TABLE public.{table} SET SCHEMA {schema}")
+
+    remaining = sorted(
+        table for table in public_tables
+        if table.startswith("statgate_") and table not in PG_TABLE_SCHEMAS
+    )
+    if remaining:
+        raise RuntimeError("Unmapped StatGate tables remain in public: " + ", ".join(remaining))
+    for schema in PG_SCHEMAS:
+        con.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM PUBLIC")
+    set_pg_search_path(con)
+
+
 def init_db():
     with db() as con:
+        prepare_postgres_schemas(con)
+        set_pg_search_path(con, "statgate_reports")
         id_type = "BIGSERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"
         report_id_type = "BIGINT" if DATABASE_URL else "INTEGER"
+        source_id_type = "BIGINT" if DATABASE_URL else "INTEGER"
         marker = "%s" if DATABASE_URL else "?"
+        file_type = "BYTEA" if DATABASE_URL else "BLOB"
         con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_reports (
-          id {id_type}, name TEXT NOT NULL, window TEXT NOT NULL,
+          id {id_type}, name TEXT NOT NULL, "window" TEXT NOT NULL,
           window_end TEXT NOT NULL, uploaded_at TEXT NOT NULL,
           facilities INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0,
           recording INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0, coverage REAL NOT NULL DEFAULT 0,
@@ -105,9 +239,25 @@ def init_db():
           clients_per_calendar_day REAL, services_recorded REAL, baseline_clients REAL,
           first_record TEXT, last_record TEXT, baseline_last_record TEXT, facility_history TEXT,
           PRIMARY KEY(report_id, source_row))""")
+        con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_report_sources (
+          id {id_type}, report_id {report_id_type} REFERENCES statgate_reports(id) ON DELETE SET NULL,
+          name TEXT NOT NULL, window_start TEXT, window_end TEXT, uploaded_at TEXT NOT NULL,
+          period_source TEXT NOT NULL DEFAULT 'Unknown', source_sha256 TEXT NOT NULL,
+          content_type TEXT NOT NULL DEFAULT 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          source_bytes {file_type} NOT NULL, source_rows INTEGER NOT NULL DEFAULT 0,
+          is_selected INTEGER NOT NULL DEFAULT 0, import_status TEXT NOT NULL DEFAULT 'imported',
+          import_error TEXT NOT NULL DEFAULT '', quality_json TEXT NOT NULL DEFAULT '{{}}',
+          UNIQUE(name, source_sha256))""")
+        con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_report_source_rows (
+          source_id {source_id_type} NOT NULL REFERENCES statgate_report_sources(id) ON DELETE CASCADE,
+          source_row INTEGER NOT NULL, row_json TEXT NOT NULL,
+          PRIMARY KEY(source_id, source_row))""")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_report_sources_window_idx ON statgate_report_sources(window_end)")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_report_sources_report_idx ON statgate_report_sources(report_id)")
         con.execute("CREATE INDEX IF NOT EXISTS statgate_facility_rows_region_idx ON statgate_facility_rows(report_id, region)")
         con.execute("CREATE INDEX IF NOT EXISTS statgate_facility_rows_district_idx ON statgate_facility_rows(report_id, district)")
         quality_columns_added = ensure_facility_row_columns(con)
+        set_pg_search_path(con, "statgate_operations")
         con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_targets (
           key TEXT NOT NULL, value REAL NOT NULL, updated_at TEXT NOT NULL,
           PRIMARY KEY(key))""")
@@ -115,12 +265,69 @@ def init_db():
           identity_key TEXT PRIMARY KEY, facility TEXT NOT NULL, region TEXT NOT NULL, district TEXT NOT NULL,
           assigned_to TEXT NOT NULL DEFAULT '', due_date TEXT, barrier TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
           state TEXT NOT NULL DEFAULT 'Open', updated_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS statgate_dropoff_causes (
+          facility TEXT NOT NULL, region TEXT NOT NULL, district TEXT NOT NULL,
+          cause TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+          PRIMARY KEY(facility, region, district))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS statgate_secondary_client_reports (
+          source_system TEXT NOT NULL CHECK(source_system IN ('dhis2_hmis105')),
+          facility_uid TEXT NOT NULL, reporting_window_end TEXT NOT NULL,
+          reported_clients NUMERIC NOT NULL CHECK(reported_clients >= 0),
+          imported_at TEXT NOT NULL, source_reference TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY(source_system, facility_uid, reporting_window_end))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS statgate_weekly_sms_districts (
+          region TEXT NOT NULL, district TEXT NOT NULL, reporting_window_end TEXT NOT NULL,
+          reported_clients NUMERIC NOT NULL CHECK(reported_clients >= 0),
+          imported_at TEXT NOT NULL, source_reference TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY(region, district, reporting_window_end))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS statgate_tablet_inventory (
+          facility_uid TEXT NOT NULL, reporting_window_end TEXT NOT NULL,
+          tablets_issued NUMERIC CHECK(tablets_issued >= 0),
+          active_syncing NUMERIC CHECK(active_syncing >= 0),
+          returned_in_store NUMERIC CHECK(returned_in_store >= 0),
+          damaged_or_lost NUMERIC CHECK(damaged_or_lost >= 0),
+          imported_at TEXT NOT NULL, source_reference TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY(facility_uid, reporting_window_end))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS statgate_clinical_outputs (
+          facility_uid TEXT NOT NULL, reporting_window_end TEXT NOT NULL,
+          opd_attendance NUMERIC CHECK(opd_attendance >= 0),
+          malaria_rdt_tests NUMERIC CHECK(malaria_rdt_tests >= 0),
+          malaria_rdt_positive NUMERIC CHECK(malaria_rdt_positive >= 0),
+          anc_first_visits NUMERIC CHECK(anc_first_visits >= 0),
+          imported_at TEXT NOT NULL, source_reference TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY(facility_uid, reporting_window_end))""")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_secondary_client_window_idx ON statgate_secondary_client_reports(reporting_window_end)")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_weekly_sms_window_idx ON statgate_weekly_sms_districts(reporting_window_end)")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_tablet_inventory_window_idx ON statgate_tablet_inventory(reporting_window_end)")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_clinical_outputs_window_idx ON statgate_clinical_outputs(reporting_window_end)")
         ensure_followup_action_columns(con)
+        set_pg_search_path(con, "statgate_audit")
         con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_audit_log (
           id {id_type}, event_type TEXT NOT NULL, entity TEXT NOT NULL,
           occurred_at TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{{}}')""")
         con.execute("CREATE INDEX IF NOT EXISTS statgate_audit_log_time_idx ON statgate_audit_log(occurred_at)")
         init_access_schema(con, id_type, report_id_type)
+        set_pg_search_path(con, "statgate_reference")
+        con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_reference_files (
+          name TEXT PRIMARY KEY, source_sha256 TEXT NOT NULL, source_bytes {file_type} NOT NULL,
+          updated_at TEXT NOT NULL)""")
+        con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_master_facilities (
+          source_row INTEGER PRIMARY KEY, {', '.join(f'{column} TEXT' for column in MASTER_FACILITY_COLUMNS)})""")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_master_facilities_name_idx ON statgate_master_facilities(facility_name)")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_master_facilities_location_idx ON statgate_master_facilities(region, district)")
+        con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_boundary_sources (
+          source_sha256 TEXT PRIMARY KEY, source_name TEXT NOT NULL, source_url TEXT NOT NULL,
+          publisher TEXT NOT NULL, boundary_vintage TEXT NOT NULL, reviewed_at TEXT NOT NULL,
+          license TEXT NOT NULL, license_url TEXT NOT NULL, caveat TEXT NOT NULL,
+          layer_counts_json TEXT NOT NULL, source_bytes {file_type} NOT NULL,
+          imported_at TEXT NOT NULL)""")
+        con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_administrative_boundaries (
+          source_sha256 TEXT NOT NULL REFERENCES statgate_boundary_sources(source_sha256) ON DELETE CASCADE,
+          admin_level INTEGER NOT NULL, feature_id TEXT NOT NULL,
+          feature_gzip {file_type} NOT NULL,
+          PRIMARY KEY(source_sha256, admin_level, feature_id))""")
+        con.execute("CREATE INDEX IF NOT EXISTS statgate_admin_boundaries_level_idx ON statgate_administrative_boundaries(source_sha256, admin_level)")
+        set_pg_search_path(con)
         existing_target = con.execute("SELECT 1 FROM statgate_targets WHERE key='daily_recording_rate_target'").fetchone()
         if not existing_target:
             con.execute(f"INSERT INTO statgate_targets (key, value, updated_at) VALUES ({marker}, {marker}, {marker})",
@@ -128,13 +335,13 @@ def init_db():
         legacy_rows_migrated = migrate_legacy_facility_rows(con)
         if quality_columns_added or legacy_rows_migrated:
             classify_existing_rows(con)
-    sync_org_units()
 
 
 ROLE_NAMES = ("Superuser", "Regional Team Lead", "Partner", "Report Uploader", "Debrief Viewer")
 
 
 def init_access_schema(con, id_type, report_id_type):
+    set_pg_search_path(con, "statgate_identity")
     marker = "%s" if DATABASE_URL else "?"
     con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_users (
       id {id_type}, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL DEFAULT '',
@@ -157,9 +364,31 @@ def init_access_schema(con, id_type, report_id_type):
     con.execute("CREATE TABLE IF NOT EXISTS statgate_user_org_unit_scopes (user_id BIGINT NOT NULL, unit_id TEXT NOT NULL, scope_type TEXT NOT NULL, PRIMARY KEY(user_id,unit_id,scope_type), FOREIGN KEY(user_id) REFERENCES statgate_users(id) ON DELETE CASCADE, FOREIGN KEY(unit_id) REFERENCES statgate_org_units(id) ON DELETE CASCADE)")
     con.execute("CREATE TABLE IF NOT EXISTS statgate_user_dimension_restrictions (user_id BIGINT NOT NULL, dimension TEXT NOT NULL, PRIMARY KEY(user_id,dimension), FOREIGN KEY(user_id) REFERENCES statgate_users(id) ON DELETE CASCADE)")
     con.execute("CREATE TABLE IF NOT EXISTS statgate_sessions (token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES statgate_users(id) ON DELETE CASCADE)")
-    con.execute("CREATE TABLE IF NOT EXISTS statgate_report_permissions (report_id BIGINT NOT NULL, permission_type TEXT NOT NULL, permission_value TEXT NOT NULL, PRIMARY KEY(report_id,permission_type,permission_value), FOREIGN KEY(report_id) REFERENCES statgate_reports(id) ON DELETE CASCADE)")
+    con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_subscriptions (
+      id {id_type}, user_id BIGINT NOT NULL, plan_code TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active', amount_usd REAL NOT NULL, amount_ugx BIGINT NOT NULL,
+      fx_rate REAL NOT NULL, started_at TEXT NOT NULL, ends_at TEXT NOT NULL,
+      payment_id BIGINT, created_at TEXT NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES statgate_users(id) ON DELETE CASCADE)""")
+    con.execute(f"""CREATE TABLE IF NOT EXISTS statgate_payment_requests (
+      id {id_type}, user_id BIGINT NOT NULL, plan_code TEXT NOT NULL,
+      amount_usd REAL NOT NULL, amount_ugx BIGINT NOT NULL, fx_rate REAL NOT NULL,
+      payment_method TEXT NOT NULL, payment_reference TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+      reviewed_at TEXT, reviewed_by BIGINT,
+      FOREIGN KEY(user_id) REFERENCES statgate_users(id) ON DELETE CASCADE)""")
+    con.execute("CREATE INDEX IF NOT EXISTS statgate_subscriptions_user_idx ON statgate_subscriptions(user_id, ends_at)")
+    con.execute("CREATE INDEX IF NOT EXISTS statgate_payment_requests_status_idx ON statgate_payment_requests(status, created_at)")
+    con.execute("CREATE TABLE IF NOT EXISTS statgate_billing_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL DEFAULT '')")
+    for setting_key in ("mtn_collection_number", "airtel_collection_number"):
+        con.execute(f"INSERT INTO statgate_billing_settings(setting_key,setting_value) VALUES({marker},{marker}) ON CONFLICT(setting_key) DO NOTHING", (setting_key, ""))
     for name in ROLE_NAMES:
         con.execute(f"INSERT INTO statgate_roles(id,name) VALUES({marker},{marker}) ON CONFLICT(id) DO NOTHING", (name.casefold().replace(" ", "_"), name))
+    set_pg_search_path(con, "statgate_reports")
+    file_type = "BYTEA" if DATABASE_URL else "BLOB"
+    con.execute("CREATE TABLE IF NOT EXISTS statgate_report_permissions (report_id BIGINT NOT NULL, permission_type TEXT NOT NULL, permission_value TEXT NOT NULL, PRIMARY KEY(report_id,permission_type,permission_value), FOREIGN KEY(report_id) REFERENCES statgate_reports(id) ON DELETE CASCADE)")
+    con.execute(f"CREATE TABLE IF NOT EXISTS statgate_report_files (report_id BIGINT PRIMARY KEY, name TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', source_bytes {file_type} NOT NULL, source_sha256 TEXT, FOREIGN KEY(report_id) REFERENCES statgate_reports(id) ON DELETE CASCADE)")
+    set_pg_search_path(con)
 
 
 def password_hash(password):
@@ -187,7 +416,7 @@ def check_password(password, encoded):
 def sync_org_units():
     """Keep the searchable Uganda org-unit tree synchronized with uploaded rows."""
     try:
-        rows = latest_facility_data().get("rows", [])
+        rows = [row for bundle in debrief_bundles(include_overlaps=True) for row in bundle["rows"]]
     except Exception:
         return
     marker = "%s" if DATABASE_URL else "?"
@@ -213,6 +442,482 @@ def sync_org_units():
                 con.execute(f"UPDATE statgate_org_units SET unit_type={marker},name={marker},region={marker},district={marker},facility={marker},parent_id={marker},unit_level={marker} WHERE id={marker}", (unit_type, name, region, district, facility, parent, level, uid))
             else:
                 con.execute(f"INSERT INTO statgate_org_units(id,unit_type,name,region,district,facility,parent_id,unit_level) VALUES({','.join([marker]*8)})", (uid, unit_type, name, region, district, facility, parent, level))
+
+
+def sync_report_files():
+    """Backfill stored source workbooks only when their saved fingerprint matches."""
+    marker = "%s" if DATABASE_URL else "?"
+    with db() as con:
+        reports = [dict(r) for r in con.execute("SELECT id,name,source_sha256 FROM statgate_reports")]
+        stored = {r["report_id"] for r in con.execute("SELECT report_id FROM statgate_report_files")}
+        by_name = {r["name"].casefold(): r for r in reports}
+        for file in REPORT_DIR.glob("*.xlsx"):
+            report = by_name.get(file.name.casefold())
+            if not report or report["id"] in stored or not report.get("source_sha256"):
+                continue
+            content = file.read_bytes()
+            fingerprint = hashlib.sha256(content).hexdigest()
+            if fingerprint != report["source_sha256"]:
+                continue
+            con.execute(f"INSERT INTO statgate_report_files(report_id,name,content_type,source_bytes,source_sha256) VALUES({','.join([marker]*5)}) ON CONFLICT(report_id) DO NOTHING",
+                        (report["id"], file.name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content, fingerprint))
+
+
+def sync_report_sources():
+    """Archive every source workbook, including alternate files for the same period."""
+    marker = "%s" if DATABASE_URL else "?"
+    with db() as con:
+        reports = {
+            str(row["window_end"]): dict(row)
+            for row in con.execute("SELECT id, name, window_end, source_sha256 FROM statgate_reports")
+        }
+        stored_sources = {
+            (str(row["name"]).casefold(), str(row["source_sha256"])): dict(row)
+            for row in con.execute("SELECT name,source_sha256,window_end,report_id,import_status FROM statgate_report_sources")
+        }
+        for file in sorted(REPORT_DIR.glob("*.xlsx")):
+            content = file.read_bytes()
+            fingerprint = hashlib.sha256(content).hexdigest()
+            stored = stored_sources.get((file.name.casefold(), fingerprint))
+            if stored:
+                existing_report = reports.get(str(stored.get("window_end") or ""))
+                expected_status = (
+                    "selected" if existing_report and existing_report["name"].casefold() == file.name.casefold()
+                    and existing_report.get("source_sha256") == fingerprint
+                    else "alternate_source" if existing_report else "not_selected"
+                )
+                expected_report_id = existing_report["id"] if existing_report else None
+                if stored["import_status"] == expected_status and stored["report_id"] == expected_report_id:
+                    continue
+            report = None
+            start = end = None
+            records = []
+            metadata = {}
+            quality = {}
+            import_error = ""
+            import_status = "unparsed"
+            try:
+                start, end, records, metadata = parse_xlsx(content, file.name)
+                quality = import_quality(records, metadata)
+                report = reports.get(end)
+                import_status = (
+                    "selected"
+                    if report and report["name"].casefold() == file.name.casefold()
+                    and report.get("source_sha256") == fingerprint
+                    else "alternate_source" if report else "not_selected"
+                )
+            except (ValueError, KeyError, zipfile.BadZipFile, ET.ParseError) as exc:
+                import_error = str(exc)
+                print(f"Archived but could not parse source workbook {file.name}: {import_error}")
+            report_id = report["id"] if report else None
+            selected = int(import_status == "selected")
+            con.execute(
+                f"""INSERT INTO statgate_report_sources
+                    (report_id,name,window_start,window_end,uploaded_at,period_source,source_sha256,
+                     source_bytes,source_rows,is_selected,import_status,import_error,quality_json)
+                    VALUES({','.join([marker] * 13)})
+                    ON CONFLICT(name,source_sha256) DO UPDATE SET
+                      report_id=excluded.report_id,window_start=excluded.window_start,
+                      window_end=excluded.window_end,period_source=excluded.period_source,
+                      source_bytes=excluded.source_bytes,source_rows=excluded.source_rows,
+                      is_selected=excluded.is_selected,import_status=excluded.import_status,
+                      import_error=excluded.import_error,quality_json=excluded.quality_json""",
+                (report_id, file.name, start, end, datetime.now().astimezone().isoformat(timespec="seconds"),
+                 metadata.get("period_source", "Unknown"), fingerprint, content, len(records), selected,
+                 import_status, import_error, json.dumps(quality, ensure_ascii=False)),
+            )
+            source = con.execute(
+                f"SELECT id FROM statgate_report_sources WHERE name={marker} AND source_sha256={marker}",
+                (file.name, fingerprint),
+            ).fetchone()
+            con.execute(f"DELETE FROM statgate_report_source_rows WHERE source_id={marker}", (source["id"],))
+            if records:
+                con.cursor().executemany(
+                    f"INSERT INTO statgate_report_source_rows(source_id,source_row,row_json) "
+                    f"VALUES({marker},{marker},{marker})",
+                    [(source["id"], row.get("source_row") or index, json.dumps(
+                        row, ensure_ascii=False, sort_keys=True, default=str))
+                     for index, row in enumerate(records, 1)],
+                )
+
+
+def sync_master_facilities():
+    """Persist the master list privately and keep the database copy current."""
+    if not MASTER_FACILITY_FILE.is_file():
+        with db() as con:
+            count = con.execute("SELECT COUNT(*) AS n FROM statgate_master_facilities").fetchone()["n"]
+        if count:
+            return
+        raise FileNotFoundError(f"Master facility list was not found: {MASTER_FACILITY_FILE}")
+
+    content = MASTER_FACILITY_FILE.read_bytes()
+    fingerprint = hashlib.sha256(content).hexdigest()
+    rows = load_master_facilities(MASTER_FACILITY_FILE)
+    marker = "%s" if DATABASE_URL else "?"
+    with db() as con:
+        stored = con.execute(
+            f"SELECT source_sha256 FROM statgate_reference_files WHERE name={marker}",
+            (MASTER_FACILITY_FILE.name,),
+        ).fetchone()
+        row_count = con.execute("SELECT COUNT(*) AS n FROM statgate_master_facilities").fetchone()["n"]
+        if stored and stored["source_sha256"] == fingerprint and row_count == len(rows):
+            return
+        columns = ", ".join(MASTER_FACILITY_COLUMNS)
+        values = ",".join([marker] * (len(MASTER_FACILITY_COLUMNS) + 1))
+        con.execute("DELETE FROM statgate_master_facilities")
+        con.cursor().executemany(
+            f"INSERT INTO statgate_master_facilities(source_row,{columns}) VALUES({values})",
+            [(index, *(row.get(column) or None for column in MASTER_FACILITY_COLUMNS))
+             for index, row in enumerate(rows, 1)],
+        )
+        con.execute(
+            f"""INSERT INTO statgate_reference_files(name,source_sha256,source_bytes,updated_at)
+                VALUES({marker},{marker},{marker},{marker})
+                ON CONFLICT(name) DO UPDATE SET source_sha256=excluded.source_sha256,
+                  source_bytes=excluded.source_bytes,updated_at=excluded.updated_at""",
+            (MASTER_FACILITY_FILE.name, fingerprint, content,
+             datetime.now().astimezone().isoformat(timespec="seconds")),
+        )
+
+
+def database_master_facilities():
+    columns = ", ".join(MASTER_FACILITY_COLUMNS)
+    with db() as con:
+        return [dict(row) for row in con.execute(
+            f"SELECT {columns} FROM statgate_master_facilities ORDER BY source_row"
+        )]
+
+
+def import_administrative_boundaries(source_bytes, source_url=BOUNDARY_SOURCE_URL):
+    """Validate and privately store boundary geometry and its licensed source archive."""
+    layers = parse_boundary_archive(source_bytes)
+    return _store_administrative_boundaries(source_bytes, layers, {
+        "source_name": BOUNDARY_SOURCE_NAME,
+        "source_url": source_url,
+        "publisher": BOUNDARY_PUBLISHER,
+        "boundary_vintage": BOUNDARY_VINTAGE,
+        "reviewed_at": BOUNDARY_REVIEWED,
+        "license": BOUNDARY_LICENSE,
+        "license_url": BOUNDARY_LICENSE_URL,
+        "caveat": BOUNDARY_CAVEAT,
+    })
+
+
+def import_uganda_census_boundaries(source_bytes):
+    """Validate and privately store the pinned UBOS 2024 census boundary release."""
+    layers = parse_uganda_census_boundary_archive(source_bytes)
+    return _store_administrative_boundaries(source_bytes, layers, {
+        "source_name": UGANDA_BOUNDARY_SOURCE_NAME,
+        "source_url": UGANDA_BOUNDARY_SOURCE_URL,
+        "publisher": UGANDA_BOUNDARY_PUBLISHER,
+        "boundary_vintage": UGANDA_BOUNDARY_VINTAGE,
+        "reviewed_at": UGANDA_BOUNDARY_REVIEWED,
+        "license": UGANDA_BOUNDARY_LICENSE,
+        "license_url": UGANDA_BOUNDARY_LICENSE_URL,
+        "caveat": UGANDA_BOUNDARY_CAVEAT,
+    })
+
+
+def _store_administrative_boundaries(source_bytes, layers, source):
+    digest = hashlib.sha256(source_bytes).hexdigest()
+    counts = {str(level): len(features) for level, features in layers.items()}
+    marker = "%s" if DATABASE_URL else "?"
+    with db() as con:
+        existing = con.execute(
+            f"SELECT 1 FROM statgate_boundary_sources WHERE source_sha256={marker}",
+            (digest,),
+        ).fetchone()
+        if existing:
+            return {"source_sha256": digest, "layer_counts": counts, "already_imported": True}
+        con.execute(
+            f"""INSERT INTO statgate_boundary_sources
+                (source_sha256,source_name,source_url,publisher,boundary_vintage,reviewed_at,
+                 license,license_url,caveat,layer_counts_json,source_bytes,imported_at)
+                VALUES({','.join([marker] * 12)})""",
+            (digest, source["source_name"], source["source_url"], source["publisher"],
+             source["boundary_vintage"], source["reviewed_at"], source["license"],
+             source["license_url"], source["caveat"],
+             json.dumps(counts, sort_keys=True), source_bytes,
+             datetime.now().astimezone().isoformat(timespec="seconds")),
+        )
+        values = [
+            (digest, level, feature["id"], encode_feature(feature))
+            for level, features in layers.items()
+            for feature in features
+        ]
+        con.cursor().executemany(
+            f"""INSERT INTO statgate_administrative_boundaries
+                (source_sha256,admin_level,feature_id,feature_gzip)
+                VALUES({','.join([marker] * 4)})""",
+            values,
+        )
+    return {"source_sha256": digest, "layer_counts": counts, "already_imported": False}
+
+
+def database_administrative_boundaries(report_rows=None, admin_levels=None):
+    """Load private boundary features, optionally limited to report district names."""
+    with db() as con:
+        source = con.execute(
+            "SELECT source_sha256,source_name,source_url,publisher,boundary_vintage,reviewed_at,"
+            "license,license_url,caveat,layer_counts_json "
+            "FROM statgate_boundary_sources ORDER BY imported_at DESC LIMIT 1"
+        ).fetchone()
+        if not source:
+            return {}, {}
+        marker = "%s" if DATABASE_URL else "?"
+        query = (
+            "SELECT admin_level,feature_gzip FROM statgate_administrative_boundaries "
+            f"WHERE source_sha256={marker}"
+        )
+        parameters = [source["source_sha256"]]
+        if admin_levels:
+            levels = tuple(sorted({int(level) for level in admin_levels}))
+            query += " AND admin_level IN (" + ",".join([marker] * len(levels)) + ")"
+            parameters.extend(levels)
+        query += " ORDER BY admin_level,feature_id"
+        rows = con.execute(query, parameters).fetchall()
+    layers = {}
+    for row in rows:
+        level = int(row["admin_level"])
+        layers.setdefault(level, []).append(decode_feature(row["feature_gzip"]))
+    if report_rows is not None:
+        layers = scope_boundary_layers(layers, report_rows)
+    metadata = dict(source)
+    metadata["layer_counts"] = json.loads(metadata.pop("layer_counts_json"))
+    return layers, metadata
+
+
+def _submission_map_bundles(user):
+    allowed_report_ids = visible_report_ids(user)
+    return [
+        bundle for bundle in debrief_bundles(include_overlaps=True)
+        if bundle["report"]["id"] in allowed_report_ids
+    ]
+
+
+def _submission_map_catalog(user, report_rows=()):
+    master_rows = [
+        {
+            "facility": str(row.get("facility_name") or ""),
+            "region": str(row.get("region") or ""),
+            "district": str(row.get("district") or ""),
+        }
+        for row in database_master_facilities()
+        if row.get("region") and row.get("district")
+    ]
+    return scope_rows(master_rows + list(report_rows), user)
+
+
+def submission_choropleth_options(user):
+    bundles = _submission_map_bundles(user)
+    catalog = _submission_map_catalog(
+        user,
+        [row for bundle in bundles for row in bundle["rows"]],
+    )
+    regions = sorted({
+        str(row.get("region") or "").strip()
+        for row in catalog if row.get("region")
+    }, key=str.casefold)
+    windows = []
+    for bundle in reversed(bundles):
+        report = bundle["report"]
+        rows = scope_rows(bundle["rows"], user)
+        windows.append({
+            "window_end": str(report.get("window_end") or ""),
+            "window": str(report.get("window") or ""),
+            "name": str(report.get("name") or ""),
+            "facilities": len(rows),
+        })
+    return {
+        "windows": windows,
+        "regions": regions,
+        "default_window_end": windows[0]["window_end"] if windows else "",
+    }
+
+
+def submission_choropleth_payload(
+    user, window_end="", level="district", metric="active_share", region_filter="",
+    district_filter="", target=None,
+):
+    bundles = _submission_map_bundles(user)
+    if not bundles:
+        raise ValueError("No reporting windows are available yet.")
+    if window_end:
+        selected = next(
+            (bundle for bundle in bundles
+             if str(bundle["report"].get("window_end") or "") == window_end),
+            None,
+        )
+        if selected is None:
+            raise ValueError("That reporting window is unavailable.")
+    else:
+        selected = bundles[-1]
+
+    report = selected["report"]
+    rows = [dict(row) for row in scope_rows(selected["rows"], user)]
+    catalog = _submission_map_catalog(user, rows)
+    available_regions = {
+        str(row.get("region") or "").strip().casefold()
+        for row in catalog if row.get("region")
+    }
+    region_filter = str(region_filter or "").strip()
+    district_filter = str(district_filter or "").strip()
+    if region_filter and region_filter.casefold() not in available_regions:
+        raise ValueError("That region is not available in the selected report window.")
+    if district_filter and (
+        level != "district"
+        or not any(
+            str(row.get("district") or "").strip().casefold() == district_filter.casefold()
+            and (
+                not region_filter
+                or str(row.get("region") or "").strip().casefold() == region_filter.casefold()
+            )
+            for row in catalog
+        )
+    ):
+        raise ValueError("That district is not available in the selected report window.")
+
+    eligible_bundles = [
+        bundle for bundle in bundles
+        if bundle["report"].get("comparison_eligible")
+        and str(bundle["report"].get("window_end") or "")
+        < str(report.get("window_end") or "")
+    ]
+    comparison_bundle = (
+        eligible_bundles[-1]
+        if report.get("comparison_eligible") and eligible_bundles
+        else None
+    )
+    previous_rows = (
+        scope_rows(comparison_bundle["rows"], user)
+        if comparison_bundle else []
+    )
+    previous_by_key = {
+        identity_key(row.get("facility"), row.get("region"), row.get("district")): row
+        for row in previous_rows
+        if bool(row.get("history_matchable", 1))
+    }
+    for row in rows:
+        previous = (
+            previous_by_key.get(identity_key(
+                row.get("facility"), row.get("region"), row.get("district")
+            ))
+            if bool(row.get("history_matchable", 1)) else None
+        )
+        row["previous_status"] = previous.get("status") if previous else None
+        current_rate = rate_as_fraction(row.get("rate"))
+        previous_rate = rate_as_fraction(previous.get("rate")) if previous else None
+        row["rate_change_points"] = (
+            (current_rate - previous_rate) * 100
+            if current_rate is not None and previous_rate is not None else None
+        )
+
+    selected_rows = [
+        row for row in rows
+        if not region_filter
+        or str(row.get("region") or "").strip().casefold() == region_filter.casefold()
+        if not district_filter
+        or str(row.get("district") or "").strip().casefold() == district_filter.casefold()
+    ]
+    master_rows = database_master_facilities()
+    facility_points, _, facility_counts = match_eregister_facilities(
+        selected_rows, master_rows
+    )
+    boundary_layers, boundary_metadata = database_administrative_boundaries(admin_levels=[2])
+    return build_choropleth_payload(
+        report_rows=rows,
+        area_catalog_rows=catalog,
+        district_features=boundary_layers.get(2, []),
+        level=level,
+        metric=metric,
+        report_window=str(report.get("window") or ""),
+        window_end=str(report.get("window_end") or ""),
+        region_filter=region_filter,
+        district_filter=district_filter,
+        target=float(
+            get_targets().get("daily_recording_rate_target", MAP_TARGET)
+            if target is None else target
+        ),
+        comparison_available=comparison_bundle is not None,
+        facility_counts=facility_counts,
+        facility_points=facility_points,
+        boundary_metadata=boundary_metadata,
+    )
+
+
+def submission_debrief_choropleth_png(user, report, level, region, district, target):
+    payload = submission_choropleth_payload(
+        user,
+        window_end=str(report.get("window_end") or ""),
+        level=level,
+        metric="active_share",
+        region_filter=region,
+        district_filter=district if level == "district" else "",
+        target=target,
+    )
+    return choropleth_png(payload, width=3000, height=1426)
+
+
+def submission_choropleth_drilldown(user, window_end, region, district=""):
+    region = str(region or "").strip()
+    district = str(district or "").strip()
+    if not window_end or not region:
+        raise ValueError("Choose a reporting window and map area.")
+    bundle = next(
+        (item for item in _submission_map_bundles(user)
+         if str(item["report"].get("window_end") or "") == window_end),
+        None,
+    )
+    if bundle is None:
+        raise ValueError("That reporting window is unavailable.")
+    rows = scope_rows(bundle["rows"], user)
+    catalog = _submission_map_catalog(user, rows)
+    if not any(str(row.get("region") or "").strip().casefold() == region.casefold()
+               and (not district or str(row.get("district") or "").strip().casefold() == district.casefold())
+               for row in catalog):
+        raise ValueError("No report data is available for that region or district.")
+    scoped = [
+        row for row in rows
+        if str(row.get("region") or "").strip().casefold() == region.casefold()
+        and (
+            not district
+            or str(row.get("district") or "").strip().casefold() == district.casefold()
+        )
+    ]
+    def public_row(row):
+        rate = rate_as_fraction(row.get("rate"))
+        return {
+            "facility": str(row.get("facility") or ""),
+            "region": str(row.get("region") or ""),
+            "district": str(row.get("district") or ""),
+            "status": str(row.get("status") or "Unknown"),
+            "rate": rate,
+            "days_since_last": row.get("days_since_last"),
+            "risk_band": str(row.get("risk_band") or ""),
+            "risk_reason": str(row.get("risk_reason") or ""),
+        }
+
+    priorities = {"Dropped off": 0, "Silent": 1, "At risk": 2}
+    flagged = sorted(
+        (row for row in scoped if row.get("status") in priorities),
+        key=lambda row: (
+            priorities[row["status"]],
+            str(row.get("region") or "").casefold(),
+            str(row.get("district") or "").casefold(),
+            str(row.get("facility") or "").casefold(),
+        ),
+    )
+    return {
+        "window": str(bundle["report"].get("window") or ""),
+        "window_end": window_end,
+        "region": region,
+        "district": district,
+        "facility_count": len(scoped),
+        "facilities": [public_row(row) for row in scoped[:250]],
+        "facilities_truncated": len(scoped) > 250,
+        "flagged_count": len(flagged),
+        "flagged": [public_row(row) for row in flagged],
+    }
 
 
 def _user_roles(con, user_id):
@@ -259,6 +964,44 @@ def user_for_token(token):
     return user
 
 
+BILLING_FX_RATE = 4315.97
+BILLING_FX_DATE = "2026-12-02"
+BILLING_PLANS = {
+    "monthly": {"label": "Monthly", "amount_usd": 20, "amount_ugx": 86500, "days": 31},
+    "yearly": {"label": "Yearly", "amount_usd": 199, "amount_ugx": 859000, "days": 365},
+}
+
+
+def billing_status(user):
+    if not user:
+        return {"required": False, "active": False}
+    if "Superuser" in user.get("roles", []):
+        return {"required": False, "active": True, "exempt": True}
+    marker = "%s" if DATABASE_URL else "?"
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with db() as con:
+        active = con.execute(f"SELECT plan_code,ends_at FROM statgate_subscriptions WHERE user_id={marker} AND status='active' AND ends_at>{marker} ORDER BY ends_at DESC LIMIT 1", (user["id"], now)).fetchone()
+        pending = con.execute(f"SELECT id,plan_code,amount_ugx,payment_method,payment_reference,created_at FROM statgate_payment_requests WHERE user_id={marker} AND status='pending' ORDER BY id DESC LIMIT 1", (user["id"],)).fetchone()
+        settings = {row["setting_key"]: row["setting_value"] for row in con.execute("SELECT setting_key,setting_value FROM statgate_billing_settings")}
+    return {"required": False, "active": bool(active), "subscription": dict(active) if active else None,
+            "pending": dict(pending) if pending else None,
+            "plans": BILLING_PLANS, "fx_rate": BILLING_FX_RATE, "fx_date": BILLING_FX_DATE,
+            "payment_channels": {"MTN Mobile Money": settings.get("mtn_collection_number", ""),
+                                 "Airtel Money": settings.get("airtel_collection_number", "")}}
+
+
+def subscription_end(start, plan_code):
+    if plan_code == "yearly":
+        try:
+            return start.replace(year=start.year + 1)
+        except ValueError:
+            return start.replace(year=start.year + 1, day=28)
+    month = start.month + 1
+    year = start.year + (month - 1) // 12
+    month = (month - 1) % 12 + 1
+    return start.replace(year=year, month=month, day=min(start.day, calendar.monthrange(year, month)[1]))
+
+
 def effective_scope_names(user, scope="output"):
     if "Superuser" in user.get("roles", []):
         return None
@@ -293,14 +1036,15 @@ def effective_scope_names(user, scope="output"):
 
 
 def scope_rows(rows, user, scope="output"):
-    allowed = effective_scope_names(user, scope)
-    if allowed is None:
-        return list(rows)
-    return [row for row in rows if any(
-        (region == str(row.get("region") or "").casefold()
-         and (not district or district == str(row.get("district") or "").casefold())
-         and (not facility or facility == str(row.get("facility") or "").casefold()))
-        for region, district, facility in allowed)]
+    return list(rows)
+
+
+def scope_bundles(bundles, user):
+    result = []
+    for bundle in bundles:
+        report = dict(bundle["report"])
+        result.append({"report": report, "rows": scope_rows(bundle["rows"], user)})
+    return result
 
 
 def bootstrap_superuser(payload):
@@ -341,6 +1085,7 @@ def login_user(username, password):
         token = secrets.token_urlsafe(40)
         con.execute(f"INSERT INTO statgate_sessions(token_hash,user_id,expires_at,created_at) VALUES({','.join([marker]*4)})", (hashlib.sha256(token.encode()).hexdigest(), row["id"], (datetime.now().astimezone()+timedelta(hours=12)).isoformat(timespec="seconds"), now))
         user = _serialize_user(con, row)
+    record_audit_event("user_login", user["username"], {"user_id": user["id"]})
     return token, user
 
 
@@ -352,6 +1097,8 @@ def create_or_update_user(payload, actor):
     if not first or not last:
         raise ValueError("First and last name are required.")
     roles = list(dict.fromkeys(payload.get("roles") or ["Partner"]))
+    if not roles:
+        raise ValueError("Assign at least one user role.")
     valid_roles = set(ROLE_NAMES)
     if any(role not in valid_roles for role in roles):
         raise ValueError("Choose valid user roles.")
@@ -361,11 +1108,24 @@ def create_or_update_user(payload, actor):
     if not actor_super and any(role in ("Superuser", "Regional Team Lead") for role in roles):
         raise PermissionError("You do not have permission to assign privileged roles.")
     scopes = payload.get("scopes") if isinstance(payload.get("scopes"), dict) else {}
+    for required_scope in ("capture", "output"):
+        if not isinstance(scopes.get(required_scope), list) or not scopes[required_scope]:
+            raise ValueError(f"Select at least one organisation unit for {required_scope} access.")
+    try:
+        max_level = int(payload.get("max_org_unit_level", 3))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Choose a valid maximum organisation unit level.") from exc
+    if max_level not in (1, 2, 3):
+        raise ValueError("Maximum organisation unit level must be Region, District, or Facility.")
     groups = payload.get("groups") if isinstance(payload.get("groups"), list) else []
     requested_ids = set(scopes.get("output", []))
     if not actor_super:
-        actor_scope = effective_scope_names(actor, "output") or set()
-        requested_scope = effective_scope_names({"roles": [], "scopes": {"output": list(requested_ids)}}, "output") or set()
+        actor_scope = effective_scope_names(actor, "output")
+        requested_scope = effective_scope_names({"roles": [], "scopes": {"output": list(requested_ids)}}, "output")
+        if requested_scope is None and actor_scope is not None:
+            raise PermissionError("Partner access must stay within your assigned region and district scope.")
+        actor_scope = actor_scope or set()
+        requested_scope = requested_scope or set()
         for region, district, facility in requested_scope:
             if not any(ar == region and (not ad or ad == district) and (not af or af == facility) for ar, ad, af in actor_scope):
                 raise PermissionError("Partner access must stay within your assigned region and district scope.")
@@ -395,14 +1155,22 @@ def create_or_update_user(payload, actor):
                 raise PermissionError("Regional Team Leads can manage Partner accounts only.")
             if not actor_super:
                 old_scope_ids = [r["unit_id"] for r in con.execute(f"SELECT unit_id FROM statgate_user_org_unit_scopes WHERE user_id={marker} AND scope_type='output'", (existing_id,))]
-                actor_scope = effective_scope_names(actor, "output") or set()
-                prior_scope = effective_scope_names({"roles": [], "scopes": {"output": old_scope_ids}}, "output") or set()
-                if any(not any(ar == r and (not ad or ad == d) and (not af or af == f) for ar, ad, af in actor_scope) for r, d, f in prior_scope):
+                actor_scope = effective_scope_names(actor, "output")
+                prior_scope = effective_scope_names({"roles": [], "scopes": {"output": old_scope_ids}}, "output")
+                if prior_scope is None and actor_scope is not None:
+                    raise PermissionError("This Partner account is outside your assigned scope.")
+                actor_scope = actor_scope or set()
+                prior_scope = prior_scope or set()
+                if not prior_scope or any(not any(ar == r and (not ad or ad == d) and (not af or af == f) for ar, ad, af in actor_scope) for r, d, f in prior_scope):
                     raise PermissionError("This Partner account is outside your assigned scope.")
             if not actor_super and payload.get("disabled") and existing_id == actor.get("id"):
                 raise PermissionError("You cannot disable your own account.")
             if actor_super and existing_id == actor.get("id") and ("Superuser" not in roles or payload.get("disabled")):
                 raise ValueError("Keep your own Superuser access active to avoid locking the system.")
+            if "Superuser" in old_roles and ("Superuser" not in roles or payload.get("disabled")):
+                active_superusers = con.execute("SELECT COUNT(*) AS n FROM statgate_users u JOIN statgate_user_roles ur ON ur.user_id=u.id WHERE ur.role_id='superuser' AND u.disabled=0").fetchone()["n"]
+                if active_superusers <= 1:
+                    raise ValueError("At least one active Superuser account must remain.")
             values = [str(payload.get("email") or "").strip(), first, last, int(bool(payload.get("disabled"))), expiration,
                       str(payload.get("language") or "en"), str(payload.get("database_language") or "en"),
                       str(payload.get("mobile") or ""), str(payload.get("whatsapp") or ""), str(payload.get("telegram") or ""),
@@ -448,7 +1216,19 @@ def admin_users(actor):
     with db() as con:
         users = [dict(r) for r in con.execute("SELECT * FROM statgate_users ORDER BY username")]
         if "Superuser" not in actor.get("roles", []):
-            users = [row for row in users if "Partner" in _user_roles(con, row["id"]) and row["id"] != actor.get("id")]
+            actor_scope = effective_scope_names(actor, "output")
+            visible_users = []
+            for row in users:
+                if "Partner" not in _user_roles(con, row["id"]) or row["id"] == actor.get("id"):
+                    continue
+                selected = [r["unit_id"] for r in con.execute(f"SELECT unit_id FROM statgate_user_org_unit_scopes WHERE user_id={marker} AND scope_type='output'", (row["id"],))]
+                scope = effective_scope_names({"roles": [], "scopes": {"output": selected}}, "output")
+                if scope is None and actor_scope is None:
+                    visible_users.append(row)
+                    continue
+                if scope and (actor_scope is None or all(any(ar == r and (not ad or ad == d) and (not af or af == f) for ar, ad, af in actor_scope) for r, d, f in scope)):
+                    visible_users.append(row)
+            users = visible_users
         return [_serialize_user(con, row) for row in users]
 
 
@@ -458,26 +1238,81 @@ def user_groups_data():
 
 
 def visible_report_ids(user):
-    marker = "%s" if DATABASE_URL else "?"
-    roles = set(user.get("roles", [])); groups = set(user.get("groups", []))
-    allowed = effective_scope_names(user, "output")
     with db() as con:
-        reports = [r["id"] for r in con.execute("SELECT id FROM statgate_reports")]
-        perms = {}
-        for r in con.execute("SELECT report_id,permission_type,permission_value FROM statgate_report_permissions"):
-            perms.setdefault(r["report_id"], []).append((r["permission_type"], r["permission_value"]))
-    result = set()
-    for rid in reports:
-        rules = perms.get(rid, [])
-        if not rules:
-            result.add(rid); continue
-        ok = False
-        for kind, val in rules:
-            if kind == "role" and val in roles: ok = True
-            elif kind == "group" and val in groups: ok = True
-            elif kind == "region" and (allowed is None or any(region == val.casefold() for region, _, _ in allowed)): ok = True
-        if ok: result.add(rid)
-    return result
+        return {row["id"] for row in con.execute("SELECT id FROM statgate_reports")}
+
+
+def reconciliation_spec():
+    spec_path = ROOT / "reports" / "eregister_reconciliation.yaml"
+    return json.loads(spec_path.read_text(encoding="utf-8"))
+
+
+def reconciliation_query(con, query_id, **parameters):
+    query = reconciliation_spec().get("queries", {}).get(query_id)
+    if not query:
+        raise ValueError(f"Reconciliation query is not configured: {query_id}")
+    marker = "%s" if DATABASE_URL else "?"
+    values = []
+    def bind(match):
+        name = match.group(1)
+        if name not in parameters:
+            raise ValueError(f"Missing reconciliation query parameter: {name}")
+        values.append(parameters[name])
+        return marker
+    sql = re.sub(r":([a-z_]+)", bind, query)
+    return [dict(row) for row in con.execute(sql, tuple(values))]
+
+
+def latest_data_for_user(user, window_end=""):
+    visible = visible_report_ids(user)
+    if window_end:
+        bundle = next((item for item in debrief_bundles(include_overlaps=True)
+            if str(item["report"].get("window_end") or "") == window_end
+            and item["report"]["id"] in visible), None)
+        if not bundle:
+            raise ValueError("Choose an available reporting window.")
+        report = dict(bundle["report"])
+        rows = scope_rows(bundle["rows"], user)
+        for row in rows:
+            row.setdefault("risk_band", "Insufficient history")
+            row.setdefault("risk_reason", "Historical data is shown from the selected reporting window.")
+            row.setdefault("previous_status", None)
+            row.setdefault("previous_rate", None)
+            row.setdefault("status_movement", "Unknown")
+            row.setdefault("rate_change_points", None)
+            row.setdefault("consecutive_flagged_weeks", 0)
+        return {**report, "report_id": report["id"], "rows": rows}
+    data = latest_facility_data()
+    if data.get("report_id") in visible:
+        data["rows"] = scope_rows(data.get("rows", []), user)
+        return data
+    bundles = [b for b in debrief_bundles(include_overlaps=True) if b["report"]["id"] in visible]
+    if not bundles:
+        return {"report_id": None, "rows": []}
+    latest = bundles[-1]
+    rows = scope_rows(latest["rows"], user)
+    for row in rows:
+        row.setdefault("risk_band", "Insufficient history")
+        row.setdefault("risk_reason", "Historical data is shown from the latest report available in StatGate.")
+        row.setdefault("previous_status", None); row.setdefault("previous_rate", None)
+        row.setdefault("status_movement", "Unknown"); row.setdefault("rate_change_points", None)
+        row.setdefault("consecutive_flagged_weeks", 0)
+    return {"report_id": latest["report"]["id"], "name": latest["report"]["name"],
+            "window": latest["report"]["window"], "window_end": latest["report"]["window_end"], "rows": rows}
+
+
+def visible_period_filter(data, user, collection_name, rate_list=False):
+    allowed_ids = visible_report_ids(user)
+    with db() as con:
+        allowed_ends = {str(row["window_end"]) for row in con.execute("SELECT id,window_end FROM statgate_reports") if row["id"] in allowed_ids}
+    original = data.get("periods", [])
+    indexes = [i for i, p in enumerate(original) if str(p.get("window_end")) in allowed_ends]
+    data["periods"] = [original[i] for i in indexes]
+    if collection_name in data:
+        for item in data[collection_name]:
+            if rate_list and isinstance(item.get("rates"), list):
+                item["rates"] = [item["rates"][i] for i in indexes if i < len(item["rates"])]
+    return data
 
 
 def ensure_report_columns(con):
@@ -740,6 +1575,15 @@ FACILITY_ROW_COLUMNS = (
 )
 
 
+def facility_row_db_value(record, column, fallback_row):
+    if column == "source_row":
+        return record.get(column) or fallback_row
+    if column in ("history_matchable", "analysis_excluded"):
+        default = 1 if column == "history_matchable" else 0
+        return int(bool(record.get(column, default)))
+    return record.get(column)
+
+
 def classify_analysis_rows(records):
     seen = set()
     classified = []
@@ -788,7 +1632,7 @@ def classify_existing_rows(con):
 
 
 def save_report(name: str, start: str, end: str, records: list[dict], replace=False, source_hash=None,
-                quality=None, period_source="Unknown"):
+                quality=None, period_source="Unknown", source_content=None):
     records = classify_analysis_rows(records)
     analysis_records = [r for r in records if not r["analysis_excluded"]]
     statuses = [r["status"] for r in analysis_records]
@@ -802,8 +1646,14 @@ def save_report(name: str, start: str, end: str, records: list[dict], replace=Fa
         if existing and not replace:
             raise ReportConflict(dict(existing))
         replaced_report = dict(existing) if existing else None
+        if replaced_report:
+            con.execute(
+                f"UPDATE statgate_report_sources SET report_id=NULL,is_selected=0 "
+                f"WHERE report_id={marker}",
+                (replaced_report["id"],),
+            )
         con.execute(f"DELETE FROM statgate_reports WHERE window_end={marker}", (end,))
-        query = f"INSERT INTO statgate_reports(name,window,window_end,uploaded_at,facilities,active,recording,flagged,coverage,source_sha256,period_source,quality_json) VALUES({','.join([marker] * 12)})"
+        query = f'INSERT INTO statgate_reports(name,"window",window_end,uploaded_at,facilities,active,recording,flagged,coverage,source_sha256,period_source,quality_json) VALUES({",".join([marker] * 12)})'
         if DATABASE_URL:
             query += " RETURNING id"
         cur = con.execute(query, (name, window, end, datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -811,9 +1661,39 @@ def save_report(name: str, start: str, end: str, records: list[dict], replace=Fa
                                   recording / len(analysis_records) if analysis_records else 0, source_hash,
                                   period_source, json.dumps(quality or {}, ensure_ascii=False)))
         report_id = cur.fetchone()["id"] if DATABASE_URL else cur.lastrowid
+        if source_content is not None:
+            con.execute(f"INSERT INTO statgate_report_files(report_id,name,content_type,source_bytes,source_sha256) VALUES({','.join([marker]*5)}) ON CONFLICT(report_id) DO UPDATE SET name=excluded.name,content_type=excluded.content_type,source_bytes=excluded.source_bytes,source_sha256=excluded.source_sha256",
+                        (report_id, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", source_content, source_hash))
+            con.execute(
+                f"""INSERT INTO statgate_report_sources
+                    (report_id,name,window_start,window_end,uploaded_at,period_source,source_sha256,
+                     source_bytes,source_rows,is_selected,import_status,quality_json)
+                    VALUES({','.join([marker] * 12)})
+                    ON CONFLICT(name,source_sha256) DO UPDATE SET report_id=excluded.report_id,
+                      window_start=excluded.window_start,window_end=excluded.window_end,
+                      period_source=excluded.period_source,source_bytes=excluded.source_bytes,
+                      source_rows=excluded.source_rows,is_selected=1,import_status='selected',
+                      import_error='',quality_json=excluded.quality_json""",
+                (report_id, name, start, end, datetime.now().astimezone().isoformat(timespec="seconds"),
+                 period_source, source_hash or hashlib.sha256(source_content).hexdigest(),
+                 source_content, len(records), 1, "selected", json.dumps(quality or {}, ensure_ascii=False)),
+            )
+            source = con.execute(
+                f"SELECT id FROM statgate_report_sources WHERE name={marker} AND source_sha256={marker}",
+                (name, source_hash or hashlib.sha256(source_content).hexdigest()),
+            ).fetchone()
+            con.execute(f"DELETE FROM statgate_report_source_rows WHERE source_id={marker}", (source["id"],))
+            if records:
+                con.cursor().executemany(
+                    f"INSERT INTO statgate_report_source_rows(source_id,source_row,row_json) "
+                    f"VALUES({marker},{marker},{marker})",
+                    [(source["id"], row.get("source_row") or index, json.dumps(
+                        row, ensure_ascii=False, sort_keys=True, default=str))
+                     for index, row in enumerate(records, 1)],
+                )
         values = []
         for fallback_row, r in enumerate(records, 1):
-            values.append(tuple(report_id if column == "report_id" else (r.get(column) if column != "source_row" else r.get("source_row", fallback_row))
+            values.append(tuple(report_id if column == "report_id" else facility_row_db_value(r, column, fallback_row)
                                 for column in FACILITY_ROW_COLUMNS))
         con.cursor().executemany(
             f"INSERT INTO statgate_facility_rows ({','.join(FACILITY_ROW_COLUMNS)}) VALUES({','.join([marker] * len(FACILITY_ROW_COLUMNS))})",
@@ -843,8 +1723,7 @@ def replace_report_rows(con, report_id, records):
     con.execute(f"DELETE FROM statgate_facility_rows WHERE report_id={marker}", (report_id,))
     values = []
     for fallback_row, row in enumerate(classified, 1):
-        values.append(tuple(report_id if column == "report_id" else (
-            row.get(column) if column != "source_row" else row.get("source_row", fallback_row))
+        values.append(tuple(report_id if column == "report_id" else facility_row_db_value(row, column, fallback_row)
                             for column in FACILITY_ROW_COLUMNS))
     if values:
         con.cursor().executemany(
@@ -978,6 +1857,10 @@ def audit_history(limit=200):
     return {"events": events}
 
 
+def audit_history_for_user(user):
+    return audit_history()
+
+
 def update_target(payload):
     if not isinstance(payload, dict):
         raise ValueError("Settings must be a JSON object.")
@@ -1012,7 +1895,7 @@ def followup_data():
     marker = "%s" if DATABASE_URL else "?"
     with db() as con:
         latest = con.execute(
-            "SELECT id, window, window_end FROM statgate_reports ORDER BY window_end DESC, id DESC LIMIT 1").fetchone()
+            'SELECT id, "window", window_end FROM statgate_reports ORDER BY window_end DESC, id DESC LIMIT 1').fetchone()
         actions = {
             row["identity_key"]: dict(row) for row in con.execute(
                 "SELECT identity_key, facility, region, district, assigned_to, due_date, barrier, note, state, updated_at "
@@ -1148,7 +2031,7 @@ def update_followup_action(payload):
         con.execute(
             f"INSERT INTO statgate_audit_log(event_type, entity, occurred_at, detail_json) VALUES({marker},{marker},{marker},{marker})",
             ("followup_updated", facility, datetime.now().astimezone().isoformat(timespec="seconds"),
-             json.dumps({"region": region, "district": district, "assigned_to": fields["assigned_to"],
+            json.dumps({"facility": facility, "region": region, "district": district, "assigned_to": fields["assigned_to"],
                          "due_date": due_date, "barrier": fields["barrier"], "state": state}, ensure_ascii=False, sort_keys=True)))
     return {"ok": True}
 
@@ -1162,7 +2045,7 @@ def overlapping_reports(start, end):
     marker = "%s" if DATABASE_URL else "?"
     with db() as con:
         reports = [dict(row) for row in con.execute(
-            f"SELECT id, name, window, window_end FROM statgate_reports WHERE window_end<>{marker} ORDER BY window_end",
+            f'SELECT id, name, "window", window_end FROM statgate_reports WHERE window_end<>{marker} ORDER BY window_end',
             (end,))]
     result = []
     for report in reports:
@@ -1316,7 +2199,7 @@ def latest_facility_data():
     target = float(get_targets().get("daily_recording_rate_target", 0.8))
     with db() as con:
         reports = [dict(row) for row in con.execute(
-            "SELECT id, name, window, window_end FROM statgate_reports ORDER BY window_end, id")]
+            'SELECT id, name, "window", window_end FROM statgate_reports ORDER BY window_end, id')]
         if not reports:
             return {"report_id": None, "rows": []}
         eligible_ids = non_overlapping_report_ids(reports)
@@ -1591,6 +2474,21 @@ def scoped_debrief_data(region, district=""):
     return scope(comparison_bundles), scope(all_bundles), national_rows
 
 
+def select_debrief_window(comparison_bundles, all_bundles, window_end):
+    if not window_end:
+        return comparison_bundles, all_bundles, all_bundles[-1]["rows"] if all_bundles else []
+    selected = next((bundle for bundle in all_bundles
+        if str(bundle["report"].get("window_end") or "") == window_end), None)
+    if selected is None:
+        raise ValueError("Choose an available reporting window.")
+    earlier = [bundle for bundle in comparison_bundles
+        if str(bundle["report"].get("window_end") or "") < window_end]
+    comparison = earlier + [selected]
+    heatmap = [bundle for bundle in all_bundles
+        if str(bundle["report"].get("window_end") or "") <= window_end]
+    return comparison, heatmap, selected["rows"]
+
+
 def expected_weekly_periods(reports):
     if not reports:
         return []
@@ -1851,7 +2749,7 @@ def seed_database():
             metadata["duplicate_sources"] = source_names_by_window[end]
         quality = import_quality(rows, metadata)
         save_report(name, start, end, rows, source_hash=hashlib.sha256(source).hexdigest(),
-                    quality=quality, period_source=metadata["period_source"])
+                    quality=quality, period_source=metadata["period_source"], source_content=source)
         print(f"Imported {name}: {len(rows):,} facilities")
         if version_counts[end] > 1:
             print(f"Review: {version_counts[end]} source files share reporting end {end}; selected {name} by modified time, then file size/name.")
@@ -1884,16 +2782,10 @@ class Handler(BaseHTTPRequestHandler):
             raise PermissionError("Only a Superuser can perform this action.")
 
     def ensure_region_scope(self, user, region, district="", scope_type="output"):
-        allowed = effective_scope_names(user, scope_type)
-        if allowed is None:
-            return
-        region_key, district_key = str(region).casefold(), str(district).casefold()
-        if district_key:
-            permitted = any(r == region_key and (not d or d == district_key) for r, d, _ in allowed)
-        else:
-            permitted = any(r == region_key and not d and not f for r, d, f in allowed)
-        if not permitted:
-            raise PermissionError("That region or district is outside your assigned data-output scope.")
+        return
+
+    def ensure_facility_scope(self, user, region, district, facility, scope_type="capture"):
+        return
 
     def scoped_report_data(self, user):
         base = report_data()
@@ -1916,7 +2808,8 @@ class Handler(BaseHTTPRequestHandler):
             metric = debrief_summary(rows)
             item.update({"facilities": metric["facilities"], "active": metric["active"], "active_share": metric["active_share"],
                          "recording": metric["recording"], "coverage": metric["recording"] / metric["facilities"] if metric["facilities"] else 0,
-                         "flagged": metric["flagged"], "median_rate": metric["median_rate"], "clients_total": metric["clients"]})
+                         "flagged": metric["flagged"], "median_rate": metric["median_rate"], "clients_total": metric["clients"],
+                         "source_rows": len(rows)})
             all_reports.append(item); by_end[str(item["window_end"])] = item
         latest = dict(all_reports[-1]); latest["rows"] = scope_rows(all_bundles[-1]["rows"], user)
         eligible = [item for item in all_reports if item.get("comparison_eligible")]
@@ -2002,12 +2895,13 @@ class Handler(BaseHTTPRequestHandler):
             with db() as con:
                 needs_setup = con.execute("SELECT 1 FROM statgate_users LIMIT 1").fetchone() is None
             if user:
-                scopes = effective_scope_names(user, "output")
-                assigned_regions = sorted({r.title() for r, _, _ in scopes}) if scopes is not None else []
-                user["scope_label"] = "Uganda / National" if scopes is None else "Uganda / " + (", ".join(assigned_regions) + (" Region" if len(assigned_regions) == 1 else "") if assigned_regions else "No assigned scope")
+                user["scope_label"] = "Uganda / National"
+                user["search_scope"] = None
             self.send_json(200, {"authenticated": bool(user), "setup_required": needs_setup,
                                  "user": user, "can_admin": self.user_can_admin(user),
-                                 "is_superuser": bool(user and "Superuser" in user.get("roles", []))})
+                                 "is_superuser": bool(user and "Superuser" in user.get("roles", [])),
+                                 "billing": (billing := billing_status(user)),
+                                 "billing_required": False})
             return
         user = self.auth_user() if path.startswith("/api/") else None
         public_paths = {"/api/login", "/api/setup", "/api/logout"}
@@ -2015,27 +2909,481 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(401, {"error": "Sign in to access StatGate."}); return
         if path.startswith("/api/admin/") and not self.user_can_admin(user):
             self.send_json(403, {"error": "You do not have access to user administration."}); return
-        if path == "/api/admin/users":
+        if path == "/api/billing/status":
+            self.send_json(200, billing_status(user))
+        elif path == "/api/admin/billing":
+            if not user or "Superuser" not in user.get("roles", []):
+                self.send_json(403, {"error": "Only Superusers can review billing requests."}); return
+            with db() as con:
+                requests = [dict(row) for row in con.execute("SELECT p.id,p.user_id,p.plan_code,p.amount_usd,p.amount_ugx,p.fx_rate,p.payment_method,p.payment_reference,p.status,p.created_at,u.username,u.first_name,u.last_name FROM statgate_payment_requests p JOIN statgate_users u ON u.id=p.user_id ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END,p.created_at DESC")]
+                subscriptions = [dict(row) for row in con.execute("SELECT s.user_id,s.plan_code,s.status,s.amount_ugx,s.started_at,s.ends_at,u.username FROM statgate_subscriptions s JOIN statgate_users u ON u.id=s.user_id ORDER BY s.ends_at DESC LIMIT 100")]
+                settings = {row["setting_key"]: row["setting_value"] for row in con.execute("SELECT setting_key,setting_value FROM statgate_billing_settings")}
+            self.send_json(200, {"requests": requests, "subscriptions": subscriptions, "plans": BILLING_PLANS,
+                                 "fx_rate": BILLING_FX_RATE, "fx_date": BILLING_FX_DATE,
+                                 "payment_channels": settings})
+        elif path == "/api/admin/users":
             self.send_json(200, {"users": admin_users(user), "roles": list(ROLE_NAMES), "groups": user_groups_data()})
         elif path == "/api/admin/org-units":
             with db() as con:
                 units = [dict(row) for row in con.execute("SELECT id,unit_type,name,region,district,facility,parent_id,unit_level FROM statgate_org_units ORDER BY unit_level,region,district,facility")]
+            units = scope_rows(units, user)
             self.send_json(200, {"units": units})
         elif path == "/api/admin/groups":
             self.send_json(200, {"groups": user_groups_data()})
+        elif path == "/api/admin/reports":
+            with db() as con:
+                reports = [dict(r) for r in con.execute('SELECT id,name,"window",window_end FROM statgate_reports ORDER BY window_end DESC,id DESC')]
+            self.send_json(200, {"reports": [{**report, "permissions": []} for report in reports],
+                                 "visibility": "All authenticated users can view all reports."})
         elif path == "/api/admin/audit":
-            self.send_json(200, audit_history() if "Superuser" in user.get("roles", []) else {"events": []})
+            self.send_json(200, audit_history_for_user(user))
         elif path == "/api/quality-history":
             try:
-                self.send_json(200, quality_history_data())
+                quality = quality_history_data()
+                visible = visible_report_ids(user)
+                scoped_quality = []
+                scoped_bundles = {b["report"]["id"]: b for b in debrief_bundles(include_overlaps=True)}
+                for report in quality.get("all_reports", []):
+                    if report["id"] not in visible: continue
+                    bundle = scoped_bundles.get(report["id"])
+                    metric_rows = scope_rows(bundle["rows"], user) if bundle else []
+                    report["facilities"] = len(metric_rows)
+                    report["source_rows"] = len(metric_rows)
+                    report["active"] = sum(r.get("status") == "Active" for r in metric_rows)
+                    report["flagged"] = sum(r.get("status") in ("At risk","Silent","Dropped off") for r in metric_rows)
+                    report["recording"] = sum(r.get("rate") is not None for r in metric_rows)
+                    report["coverage"] = report["recording"] / report["facilities"] if report["facilities"] else 0
+                    report["quality"] = {"data_cleaning":{"analysis_rows":report["facilities"]}}
+                    scoped_quality.append(report)
+                self.send_json(200, {"all_reports": scoped_quality})
+            except Exception as exc:
+                self.send_json(500, {"error": str(exc)})
+        elif re.fullmatch(r"/api/reports/\d+/download", path):
+            try:
+                report_id = int(path.split("/")[3])
+                if report_id not in visible_report_ids(user):
+                    self.send_json(404, {"error": "That report is not available to this account."}); return
+                if "Superuser" in user.get("roles", []):
+                    marker = "%s" if DATABASE_URL else "?"
+                    with db() as con:
+                        source = con.execute(f"SELECT name,content_type,source_bytes FROM statgate_report_files WHERE report_id={marker}", (report_id,)).fetchone()
+                    if source:
+                        self.send_bytes(200, bytes(source["source_bytes"]), source["content_type"], download_name=Path(source["name"]).name)
+                        return
+                bundle = next((b for b in debrief_bundles(include_overlaps=True) if b["report"]["id"] == report_id), None)
+                if not bundle:
+                    self.send_json(404, {"error": "The report file is no longer available."}); return
+                rows = scope_rows(bundle["rows"], user)
+                content = build_facility_line_list_xlsx(rows)
+                safe_end = re.sub(r"[^0-9-]", "", str(bundle["report"].get("window_end") or "latest")) or "latest"
+                self.send_bytes(200, content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                download_name=f"statgate-{safe_end}-all-facilities.xlsx")
             except Exception as exc:
                 self.send_json(500, {"error": str(exc)})
         elif path == "/api/data":
             self.send_json(200, self.scoped_report_data(user))
+        elif path == "/api/report-window":
+            try:
+                window_end = parse_qs(parsed.query).get("window_end", [""])[0].strip()
+                report = latest_data_for_user(user, window_end)
+                rows = report["rows"]
+                metrics = debrief_summary(rows)
+                report.update({key: metrics.get(key) for key in ("facilities", "active", "active_share", "recording", "flagged", "median_rate", "clients")})
+                report["coverage"] = metrics["recording"] / metrics["facilities"] if metrics["facilities"] else None
+                report["rows"] = rows
+                self.send_json(200, report)
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(500, {"error": str(exc)})
+        elif path == "/api/reconciliation":
+            try:
+                query = parse_qs(parsed.query)
+                window_end = query.get("window_end", [""])[0].strip()
+                region_filter = query.get("region", [""])[0].strip()
+                district_filter = query.get("district", [""])[0].strip()
+                if district_filter and not region_filter:
+                    raise ValueError("Choose a region before filtering by district.")
+                latest = latest_data_for_user(user, window_end) if window_end else latest_data_for_user(user)
+                rows = [row for row in latest.get("rows", [])
+                    if (not region_filter or str(row.get("region") or "").casefold() == region_filter.casefold())
+                    and (not district_filter or str(row.get("district") or "").casefold() == district_filter.casefold())]
+                master = [facility for facility in database_master_facilities()
+                    if (not region_filter or str(facility.get("region") or "").casefold() == region_filter.casefold())
+                    and (not district_filter or str(facility.get("district") or "").casefold() == district_filter.casefold())]
+                matched, unmatched, counts = match_eregister_facilities(rows, master)
+                coordinates_missing = sum(
+                    1 for facility in master
+                    if facility.get("region") and facility.get("district")
+                    and (not str(facility.get("latitude") or "").strip()
+                         or not str(facility.get("longitude") or "").strip())
+                )
+                missing_coordinates_by_district = {}
+                for facility in master:
+                    if (facility.get("region") and facility.get("district")
+                            and (not str(facility.get("latitude") or "").strip()
+                                 or not str(facility.get("longitude") or "").strip())):
+                        key = (normalize_facility_key(facility.get("region")),
+                            normalize_facility_key(facility.get("district"), district=True))
+                        missing_coordinates_by_district[key] = missing_coordinates_by_district.get(key, 0) + 1
+                unresolved_by_district = {}
+                for facility in unmatched:
+                    key = (normalize_facility_key(facility.get("region")),
+                        normalize_facility_key(facility.get("district"), district=True))
+                    unresolved_by_district[key] = unresolved_by_district.get(key, 0) + 1
+                districts = {}
+                all_rates = []
+                all_client_values = []
+                all_day_values = []
+                all_client_day_pairs = []
+                for row in rows:
+                    district = str(row.get("district") or "Unknown")
+                    region = str(row.get("region") or "Unknown")
+                    district_key = (normalize_facility_key(region), normalize_facility_key(district, district=True))
+                    item = districts.setdefault(district_key, {"region": region, "district": district, "facilities": 0,
+                        "active": 0, "flagged": 0, "recording_values": [], "client_values": [], "day_values": [],
+                        "client_day_pairs": []})
+                    item["facilities"] += 1
+                    item["active"] += row.get("status") == "Active"
+                    item["flagged"] += row.get("status") in ("At risk", "Silent", "Dropped off")
+                    rate = rate_as_fraction(row.get("rate"))
+                    if rate is not None:
+                        item["recording_values"].append(rate)
+                        all_rates.append(rate)
+                    if row.get("clients") is not None:
+                        item["client_values"].append(row["clients"])
+                        all_client_values.append(row["clients"])
+                    days = row.get("days_recorded")
+                    if days is not None:
+                        item["day_values"].append(days)
+                        all_day_values.append(days)
+                    clients = row.get("clients")
+                    if clients is not None and days is not None and days > 0:
+                        item["client_day_pairs"].append((clients, days))
+                        all_client_day_pairs.append((clients, days))
+                for item in districts.values():
+                    values = sorted(item.pop("recording_values"))
+                    client_values = item.pop("client_values")
+                    day_values = item.pop("day_values")
+                    client_day_pairs = item.pop("client_day_pairs")
+                    count = len(values)
+                    item["median_rate"] = ((values[(count - 1) // 2] + values[count // 2]) / 2) if count else None
+                    item["active_share"] = item["active"] / item["facilities"] if item["facilities"] else None
+                    item["clients"] = sum(client_values) if client_values else None
+                    item["active_days"] = sum(day_values) if day_values else None
+                    district_key = (normalize_facility_key(item["region"]),
+                        normalize_facility_key(item["district"], district=True))
+                    item["map_cleanup_facilities"] = unresolved_by_district.get(district_key, 0)
+                    item["missing_coordinates"] = missing_coordinates_by_district.get(district_key, 0)
+                    item["clients_per_recorded_day"] = (
+                        sum(pair[0] for pair in client_day_pairs) / sum(pair[1] for pair in client_day_pairs)
+                        if client_day_pairs else None
+                    )
+                report_rows_by_district = {}
+                for row in rows:
+                    district_key = (normalize_facility_key(row.get("region")),
+                        normalize_facility_key(row.get("district"), district=True))
+                    report_rows_by_district.setdefault(district_key, []).append(row)
+                facility_uid_index = {}
+                for facility in master:
+                    facility_uid = str(facility.get("dhis2_id") or facility.get("nhfr_identifier") or "").strip()
+                    if not facility_uid:
+                        continue
+                    identity = (normalize_facility_key(facility.get("region")),
+                        normalize_facility_key(facility.get("district"), district=True))
+                    for name in (facility.get("facility_name"), facility.get("short_name")):
+                        if not name:
+                            continue
+                        key = (normalize_facility_key(name), *identity)
+                        facility_uid_index.setdefault(key, set()).add(facility_uid)
+                report_spec = reconciliation_spec()
+                with db() as con:
+                    dhis_rows = reconciliation_query(con, "dhis2_clients_by_facility",
+                        window_end=latest.get("window_end", ""))
+                    sms_rows = reconciliation_query(con, "weekly_sms_clients_by_district",
+                        window_end=latest.get("window_end", ""))
+                    tablet_rows = reconciliation_query(con, "tablet_inventory_by_facility",
+                        window_end=latest.get("window_end", ""))
+                    clinical_rows = reconciliation_query(con, "clinical_outputs_by_facility",
+                        window_end=latest.get("window_end", ""))
+                dhis_by_uid = {str(item["facility_uid"]): float(item["reported_clients"]) for item in dhis_rows}
+                sms_by_area = {
+                    (normalize_facility_key(item["region"]), normalize_facility_key(item["district"], district=True)):
+                    float(item["reported_clients"]) for item in sms_rows
+                }
+                source_comparison = []
+                def facility_uid_for_report(row):
+                    key = (normalize_facility_key(row.get("facility")),
+                        normalize_facility_key(row.get("region")),
+                        normalize_facility_key(row.get("district"), district=True))
+                    candidate_uids = facility_uid_index.get(key, set())
+                    return next(iter(candidate_uids)) if len(candidate_uids) == 1 else None
+                for district_key, item in districts.items():
+                    district_rows = report_rows_by_district.get(district_key, [])
+                    er_clients = item.get("clients")
+                    er_days = item.get("active_days")
+                    known_client_total = bool(district_rows) and all(row.get("clients") is not None for row in district_rows)
+                    dhis_values = []
+                    for row in district_rows:
+                        uid = facility_uid_for_report(row)
+                        if uid in dhis_by_uid:
+                            dhis_values.append(dhis_by_uid[uid])
+                    sms_area = (normalize_facility_key(item["region"]),
+                        normalize_facility_key(item["district"], district=True))
+                    sms_value = sms_by_area.get(sms_area) if sms_area else None
+                    dhis_value = sum(dhis_values) if dhis_values else None
+                    dhis_complete = bool(district_rows) and len(dhis_values) == len(district_rows)
+                    for source_name, reported_value, complete in (
+                        ("DHIS2 / HMIS 105", dhis_value, dhis_complete),
+                        ("Weekly SMS", sms_value, sms_value is not None),
+                    ):
+                        if reported_value is None:
+                            state = "No data"
+                        elif not complete:
+                            state = "Partial source coverage"
+                        elif not known_client_total:
+                            state = "eRegister client total incomplete"
+                        else:
+                            state = "Compared"
+                        variance = reported_value - er_clients if state == "Compared" and er_clients is not None else None
+                        sync_state = (
+                            "No data" if state == "No data" else state if variance is None else
+                            "Aggregate exceeds eRegister" if variance > 0 else
+                            "eRegister exceeds aggregate" if variance < 0 else "Aligned"
+                        )
+                        source_comparison.append({
+                            "region": item["region"], "district": item["district"], "source": source_name,
+                            "eregister_active_days": er_days, "eregister_clients": er_clients,
+                            "aggregate_reported_clients": reported_value,
+                            "variance": variance, "sync_lag_status": sync_state,
+                        })
+                capture_variance = None
+                for source_name in ("DHIS2 / HMIS 105", "Weekly SMS"):
+                    comparison_rows = [row for row in source_comparison if row["source"] == source_name]
+                    if comparison_rows and all(row["variance"] is not None for row in comparison_rows):
+                        capture_variance = sum(row["variance"] for row in comparison_rows)
+                        break
+                tablet_by_uid = {str(item["facility_uid"]): item for item in tablet_rows}
+                tablet_fields = ("tablets_issued", "active_syncing", "returned_in_store", "damaged_or_lost")
+                for district_key, item in districts.items():
+                    district_rows = report_rows_by_district.get(district_key, [])
+                    district_uids = [facility_uid_for_report(row) for row in district_rows]
+                    district_tablets = [tablet_by_uid[uid] for uid in district_uids if uid and uid in tablet_by_uid]
+                    district_complete = bool(district_rows) and None not in district_uids \
+                        and len(set(district_uids)) == len(district_uids) \
+                        and len(district_tablets) == len(district_rows) \
+                        and all(all(record.get(field) is not None for field in tablet_fields) for record in district_tablets)
+                    if district_complete:
+                        issued = sum(float(record["tablets_issued"]) for record in district_tablets)
+                        accounted = sum(float(record["active_syncing"]) + float(record["returned_in_store"])
+                            + float(record["damaged_or_lost"]) for record in district_tablets)
+                        item["tablets_issued"] = issued
+                        item["accounted_tablets"] = accounted
+                        item["asset_variance"] = issued - accounted
+                        item["asset_status"] = "Balanced" if item["asset_variance"] == 0 else "Variance"
+                    else:
+                        item["tablets_issued"] = None
+                        item["accounted_tablets"] = None
+                        item["asset_variance"] = None
+                        item["asset_status"] = "No data"
+                selected_uids = [facility_uid_for_report(row) for row in rows]
+                selected_tablets = [tablet_by_uid[uid] for uid in selected_uids if uid and uid in tablet_by_uid]
+                tablet_complete = bool(rows) and None not in selected_uids and len(set(selected_uids)) == len(selected_uids) \
+                    and len(selected_tablets) == len(rows) and all(
+                    all(item.get(field) is not None for field in tablet_fields) for item in selected_tablets
+                )
+                tablets_issued = sum(float(item["tablets_issued"]) for item in selected_tablets) if tablet_complete else None
+                tablets_accounted = sum(
+                    float(item["active_syncing"]) + float(item["returned_in_store"]) + float(item["damaged_or_lost"])
+                    for item in selected_tablets
+                ) if tablet_complete else None
+                tablet_accountability = (
+                    sum(float(item["active_syncing"]) for item in selected_tablets) / tablets_issued
+                    if tablet_complete and tablets_issued and tablets_issued > 0 else None
+                )
+                selected_uid_set = {uid for uid in selected_uids if uid}
+                clinical_by_uid = {str(item["facility_uid"]): item for item in clinical_rows
+                    if str(item["facility_uid"]) in selected_uid_set}
+                clinical_facilities_loaded = len(clinical_by_uid)
+                clinical_metrics = (
+                    ("OPD attendance", "opd_attendance"),
+                    ("Malaria RDT tests", "malaria_rdt_tests"),
+                    ("Malaria RDT positive", "malaria_rdt_positive"),
+                    ("ANC first visits", "anc_first_visits"),
+                )
+                clinical_summary = []
+                for label, field in clinical_metrics:
+                    metric_values = [clinical_by_uid[uid].get(field) for uid in selected_uid_set if uid in clinical_by_uid
+                        and clinical_by_uid[uid].get(field) is not None]
+                    complete = bool(rows) and len(selected_uid_set) == len(rows) \
+                        and len(clinical_by_uid) == len(rows) and len(metric_values) == len(rows)
+                    clinical_summary.append({
+                        "source": "Clinical outputs", "metric": label,
+                        "value": sum(float(value) for value in metric_values) if metric_values else None,
+                        "status": "No data" if not metric_values else "Imported" if complete else "Partial source coverage",
+                    })
+                dhis_total = sum(row["aggregate_reported_clients"] for row in source_comparison
+                    if row["source"] == "DHIS2 / HMIS 105" and row["aggregate_reported_clients"] is not None)
+                sms_total = sum(row["aggregate_reported_clients"] for row in source_comparison
+                    if row["source"] == "Weekly SMS" and row["aggregate_reported_clients"] is not None)
+                def source_total_status(source_name, total):
+                    source_rows = [row for row in source_comparison if row["source"] == source_name]
+                    observed = [row for row in source_rows if row["aggregate_reported_clients"] is not None]
+                    if not observed:
+                        return None, "No data"
+                    return total, "Imported" if len(observed) == len(source_rows) else "Partial source coverage"
+                dhis_total, dhis_status = source_total_status("DHIS2 / HMIS 105", dhis_total)
+                sms_total, sms_status = source_total_status("Weekly SMS", sms_total)
+                all_rates.sort()
+                middle = len(all_rates) // 2
+                median_rate = ((all_rates[middle - 1] + all_rates[middle]) / 2
+                    if all_rates and len(all_rates) % 2 == 0 else all_rates[middle] if all_rates else None)
+                target = float(get_targets().get("daily_recording_rate_target", MAP_TARGET))
+                total_clients = sum(all_client_values) if all_client_values else None
+                total_days = sum(all_day_values) if all_day_values else None
+                clients_per_recorded_day = (
+                    sum(pair[0] for pair in all_client_day_pairs) / sum(pair[1] for pair in all_client_day_pairs)
+                    if all_client_day_pairs else None
+                )
+                with db() as con:
+                    causes = [dict(row) for row in con.execute(
+                        "SELECT facility,region,district,cause,updated_by,updated_at FROM statgate_dropoff_causes")]
+                cause_by_identity = {(item["facility"].casefold(), item["region"].casefold(), item["district"].casefold()): item["cause"] for item in causes}
+                dropoff_facilities = [{"facility": row.get("facility"), "region": row.get("region"),
+                    "district": row.get("district"), "status": row.get("status"),
+                    "cause": cause_by_identity.get((str(row.get("facility") or "").casefold(),
+                        str(row.get("region") or "").casefold(), str(row.get("district") or "").casefold()), "Uninvestigated")}
+                    for row in rows if row.get("status") in ("At risk", "Silent", "Dropped off")]
+                facility_effort = [{
+                    "facility": row.get("facility"), "region": row.get("region"), "district": row.get("district"),
+                    "active_days": row.get("days_recorded"), "clients": row.get("clients"),
+                    "clients_per_recorded_day": (
+                        row.get("clients") / row.get("days_recorded")
+                        if row.get("clients") is not None and row.get("days_recorded")
+                        and row.get("days_recorded") > 0 else None
+                    ),
+                    "peak_daily_clients": None, "capture_pattern": None,
+                } for row in rows]
+                facility_effort.sort(key=lambda row: (
+                    str(row.get("region") or "").casefold(),
+                    str(row.get("district") or "").casefold(),
+                    str(row.get("facility") or "").casefold()))
+                record_audit_event("reconciliation_report_viewed", user.get("username", "unknown"), {
+                    "window_end": latest.get("window_end", ""), "region": region_filter,
+                    "district": district_filter, "facilities": len(rows),
+                })
+                self.send_json(200, {"window": latest.get("window", ""), "window_end": latest.get("window_end", ""),
+                    "total_facilities": len(rows), "active": sum(r.get("status") == "Active" for r in rows),
+                    "flagged": sum(r.get("status") in ("At risk", "Silent", "Dropped off") for r in rows),
+                    "mapped_facilities": len(matched), "unmatched_facilities": len(unmatched),
+                    "active_rate_variance": (sum(r.get("status") == "Active" for r in rows) / len(rows) - target) if rows else None,
+                    "median_daily_rate": median_rate, "clients_per_recorded_day": clients_per_recorded_day,
+                    "capture_variance": capture_variance, "tablet_accountability": tablet_accountability, "target": target,
+                    "missing_coordinates": coordinates_missing, "districts": sorted(districts.values(), key=lambda x: (x["region"].casefold(), x["district"].casefold())),
+                    "facility_effort": facility_effort,
+                    "source_comparison": source_comparison,
+                    "dropoff_facilities": dropoff_facilities,
+                    "source_reconciliation": [
+                        {"source": "DHIS2 / HMIS 105", "metric": "Reported clients", "value": dhis_total, "status": dhis_status},
+                        {"source": "Weekly SMS", "metric": "Reported clients", "value": sms_total, "status": sms_status},
+                        {"source": "Tablet inventory", "metric": "Accountability rate", "value": tablet_accountability, "status": "Imported" if tablet_accountability is not None else "No data"},
+                        {"source": "Clinical outputs", "metric": "Facility windows linked", "value": clinical_facilities_loaded or None, "status": "Imported" if clinical_facilities_loaded else "No data"},
+                    ] + clinical_summary,
+                    "external_sources": {"dhis2_sms": None, "tablet_inventory": None, "clinical_outputs": None},
+                    "facility_match_counts": counts, "spec": report_spec})
+            except Exception as exc:
+                self.send_json(500, {"error": str(exc)})
         elif path == "/api/facilities":
-            data = latest_facility_data(); data["rows"] = scope_rows(data.get("rows", []), user)
-            self.send_json(200, data)
-        elif path in ("/api/facility-map", "/api/facility-map/unmatched.csv"):
+            try:
+                self.send_json(200, latest_data_for_user(user, parse_qs(parsed.query).get("window_end", [""])[0].strip()))
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/choropleth/options":
+            try:
+                self.send_json(200, submission_choropleth_options(user))
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(500, {"error": str(exc)})
+        elif path == "/api/choropleth/drilldown":
+            try:
+                query = parse_qs(parsed.query)
+                self.send_json(200, submission_choropleth_drilldown(
+                    user,
+                    window_end=query.get("window_end", [""])[0].strip(),
+                    region=query.get("region", [""])[0].strip(),
+                    district=query.get("district", [""])[0].strip(),
+                ))
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(500, {"error": str(exc)})
+        elif path in (
+            "/api/choropleth", "/api/choropleth.png", "/api/choropleth.csv",
+            "/api/choropleth/facilities.csv",
+        ):
+            try:
+                query = parse_qs(parsed.query)
+                payload = submission_choropleth_payload(
+                    user,
+                    window_end=query.get("window_end", [""])[0].strip(),
+                    level=query.get("level", ["district"])[0].strip(),
+                    metric=query.get("metric", ["active_share"])[0].strip(),
+                    region_filter=query.get("region", [""])[0].strip(),
+                    district_filter=query.get("district", [""])[0].strip(),
+                )
+                scope_slug = re.sub(
+                    r"[^A-Za-z0-9_-]+", "-",
+                    payload["region_filter"] or "assigned-areas",
+                ).strip("-").lower()
+                safe_end = re.sub(r"[^0-9-]", "", payload["window_end"]) or "latest"
+                base_name = (
+                    f"statgate-{payload['level']}-{payload['metric']}-"
+                    f"{scope_slug}-{safe_end}"
+                )
+                if path.endswith("/facilities.csv"):
+                    self.send_bytes(
+                        200,
+                        choropleth_facilities_csv(payload),
+                        "text/csv; charset=utf-8",
+                        download_name=f"{base_name}-facilities.csv",
+                        extra_headers={"Cache-Control": "no-store"},
+                    )
+                elif path.endswith(".png"):
+                    self.send_bytes(
+                        200,
+                        choropleth_png(payload),
+                        "image/png",
+                        download_name=f"{base_name}.png",
+                        extra_headers={"Cache-Control": "no-store"},
+                    )
+                elif path.endswith(".csv"):
+                    self.send_bytes(
+                        200,
+                        choropleth_csv(payload),
+                        "text/csv; charset=utf-8",
+                        download_name=f"{base_name}.csv",
+                        extra_headers={"Cache-Control": "no-store"},
+                    )
+                else:
+                    download = query.get("download", [""])[0] == "1"
+                    self.send_bytes(
+                        200,
+                        choropleth_html(payload, downloadable=download),
+                        "text/html; charset=utf-8",
+                        download_name=f"{base_name}.html" if download else None,
+                        extra_headers={"Cache-Control": "no-store"},
+                    )
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(500, {"error": str(exc)})
+        elif path in ("/api/facility-map", "/api/facility-map.png",
+                      "/api/facility-map/unmatched.csv"):
             try:
                 query = parse_qs(parsed.query)
                 region = query.get("region", [""])[0].strip()
@@ -2047,8 +3395,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Choose a valid eRegister status.")
                 if district and not region:
                     raise ValueError("Choose a region before filtering by district.")
-                data = latest_facility_data()
-                rows = scope_rows(data.get("rows", []), user)
+                data = latest_data_for_user(user, query.get("window_end", [""])[0].strip())
+                rows = data.get("rows", [])
                 if region and region not in {str(row.get("region") or "") for row in rows}:
                     raise ValueError("Choose a region in your current eRegister data.")
                 if district and district not in {str(row.get("district") or "") for row in rows
@@ -2059,13 +3407,32 @@ class Handler(BaseHTTPRequestHandler):
                      if (not region or row.get("region") == region)
                      and (not district or row.get("district") == district)
                      and (not status or row.get("status") == status)],
-                    load_master_facilities(MASTER_FACILITY_FILE))
+                    database_master_facilities())
+                boundary_scope_rows = [
+                    row for row in rows
+                    if (not region or row.get("region") == region)
+                    and (not district or row.get("district") == district)
+                ]
+                boundary_layers, boundary_metadata = database_administrative_boundaries(
+                    boundary_scope_rows)
                 if path.endswith(".csv"):
                     self.send_bytes(
                         200,
                         unresolved_facilities_csv(unresolved),
                         "text/csv; charset=utf-8",
                         download_name=f"statgate-unmapped-eregister-facilities-{data.get('window_end') or 'latest'}.csv",
+                    )
+                elif path.endswith(".png"):
+                    scope_name = f"{region}-{district}" if district else region or "national"
+                    scope_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", scope_name).strip("-").lower()
+                    content = build_facility_map_png(
+                        points, counts, scope_name, data.get("window") or "",
+                        boundary_layers, boundary_metadata)
+                    self.send_bytes(
+                        200,
+                        content,
+                        "image/png",
+                        download_name=f"statgate-facility-map-{scope_slug}-{data.get('window_end') or 'latest'}.png",
                     )
                 else:
                     map_query = urlencode({key: value for key, value in
@@ -2075,8 +3442,16 @@ class Handler(BaseHTTPRequestHandler):
                     if map_query:
                         unresolved_url += "?" + map_query
                     content = build_facility_map(
-                        points, counts, data.get("window") or "", unresolved_url)
-                    self.send_bytes(200, content, "text/html; charset=utf-8")
+                        points, counts, data.get("window") or "", unresolved_url,
+                        boundary_layers, boundary_metadata)
+                    download_name = None
+                    if query.get("download", [""])[0] == "1":
+                        scope_name = f"{region}-{district}" if district else region or "national"
+                        scope_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", scope_name).strip("-").lower()
+                        download_name = (
+                            f"statgate-facility-map-{scope_slug}-{data.get('window_end') or 'latest'}.html")
+                    self.send_bytes(
+                        200, content, "text/html; charset=utf-8", download_name=download_name)
             except ValueError as exc:
                 self.send_json(400, {"error": str(exc)})
             except PermissionError as exc:
@@ -2096,7 +3471,7 @@ class Handler(BaseHTTPRequestHandler):
                 valid_risk_bands = {"", "Priority now", "Watch next week", "Monitor", "Stable", "Insufficient history"}
                 if status not in valid_statuses or risk_band not in valid_risk_bands:
                     raise ValueError("Choose a valid status and early-warning filter.")
-                data = latest_facility_data(); data["rows"] = scope_rows(data.get("rows", []), user)
+                data = latest_data_for_user(user)
                 rows = [row for row in data["rows"]
                         if (not region or region == str(row.get("region", "")).casefold())
                         and (not district or district == str(row.get("district", "")).casefold())
@@ -2134,19 +3509,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(500, {"error": str(exc)})
         elif path == "/api/audit":
             try:
-                self.send_json(200, audit_history() if "Superuser" in user.get("roles", []) else {"events": []})
+                self.send_json(200, audit_history_for_user(user))
             except Exception as exc:
                 self.send_json(500, {"error": str(exc)})
         elif path == "/api/debrief/options":
             try:
                 visible = visible_report_ids(user)
-                bundles = [b for b in debrief_bundles() if b["report"]["id"] in visible]
+                query = parse_qs(parsed.query)
+                window_end = query.get("window_end", [""])[0].strip()
+                region_filter = query.get("region", [""])[0].strip()
+                district_filter = query.get("district", [""])[0].strip()
+                bundles = [b for b in debrief_bundles(include_overlaps=True)
+                    if b["report"]["id"] in visible
+                    and (not window_end or str(b["report"].get("window_end") or "") == window_end)]
                 bundles = [{**b, "rows": scope_rows(b["rows"], user)} for b in bundles]
                 rows = bundles[-1]["rows"] if bundles else []
-                regions = sorted({str(r["region"]) for r in rows if r.get("region")})
-                districts = sorted({(str(r["region"]), str(r["district"])) for r in rows if r.get("district")})
+                regions = sorted({str(r["region"]) for r in rows if r.get("region")
+                    and (not region_filter or str(r["region"]) == region_filter)})
+                districts = sorted({(str(r["region"]), str(r["district"])) for r in rows
+                    if r.get("district") and (not region_filter or str(r["region"]) == region_filter)
+                    and (not district_filter or str(r["district"]) == district_filter)})
                 self.send_json(200, {"window": bundles[-1]["report"]["window"] if bundles else "", "regions": regions,
-                                     "districts": [{"region": r, "district": d} for r, d in districts]})
+                                     "districts": [{"region": r, "district": d} for r, d in districts],
+                                     "window_end": bundles[-1]["report"].get("window_end", "") if bundles else ""})
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
             except Exception as exc:
                 self.send_json(500, {"error": str(exc)})
         elif path == "/api/trends":
@@ -2157,9 +3544,7 @@ class Handler(BaseHTTPRequestHandler):
                 if district and not region:
                     raise ValueError("Choose a region before filtering by district.")
                 if region: self.ensure_region_scope(user, region, district)
-                elif effective_scope_names(user, "output") is not None:
-                    raise PermissionError("Choose a region within your assigned scope.")
-                self.send_json(200, performance_trend_data(region, district))
+                self.send_json(200, visible_period_filter(performance_trend_data(region, district), user, "facilities", True))
             except PermissionError as exc:
                 self.send_json(403, {"error": str(exc)})
             except ValueError as exc:
@@ -2174,7 +3559,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not region or not district:
                     raise ValueError("Choose a region and district to view facility history.")
                 self.ensure_region_scope(user, region, district)
-                self.send_json(200, facility_heatmap_data(region, district))
+                self.send_json(200, visible_period_filter(facility_heatmap_data(region, district), user, "facilities", True))
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
             except ValueError as exc:
                 self.send_json(400, {"error": str(exc)})
             except Exception as exc:
@@ -2190,24 +3577,29 @@ class Handler(BaseHTTPRequestHandler):
                 if level == "district" and not district:
                     raise ValueError("Choose a district.")
                 self.ensure_region_scope(user, region, district if level == "district" else "")
-                if level == "district" and "Partner" in user.get("roles", []) and "Debrief Viewer" not in user.get("roles", []) and "Superuser" not in user.get("roles", []):
-                    raise PermissionError("A Debrief Viewer role is required to download presentations.")
                 comparison_scoped, scoped, national_rows = scoped_debrief_data(
                     region, district if level == "district" else "")
                 allowed_ids = visible_report_ids(user)
                 comparison_scoped = [b for b in comparison_scoped if b["report"]["id"] in allowed_ids]
                 scoped = [b for b in scoped if b["report"]["id"] in allowed_ids]
-                comparison_scoped = [{**b, "rows": scope_rows(b["rows"], user)} for b in comparison_scoped]
-                scoped = [{**b, "rows": scope_rows(b["rows"], user)} for b in scoped]
+                comparison_scoped, scoped, national_rows = select_debrief_window(
+                    comparison_scoped, scoped, query.get("window_end", [""])[0].strip())
+                comparison_scoped = scope_bundles(comparison_scoped, user)
+                scoped = scope_bundles(scoped, user)
                 national_rows = scope_rows(national_rows, user)
                 if not scoped or not scoped[-1]["rows"]:
                     raise ValueError("No data is available for that region or district.")
+                target = float(get_targets().get("daily_recording_rate_target", MAP_TARGET))
+                map_image = submission_debrief_choropleth_png(
+                    user, scoped[-1]["report"], level, region, district, target
+                )
                 deck = make_debrief(level, region, district, scoped, national_rows,
                                     ROOT / "frontend" / "assets" / "statgate-logo.png",
-                                    float(get_targets().get("daily_recording_rate_target", 0.8)),
+                                    target,
                                     heatmap_bundles=scoped,
                                     comparison_bundles=comparison_scoped,
-                                    followups=followup_data().get("facilities", []))
+                                    followups=scope_rows(followup_data().get("facilities", []), user),
+                                    submission_choropleth_png=map_image)
                 self.send_bytes(200, preview_html(deck).encode("utf-8"), "text/html; charset=utf-8")
             except ValueError as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -2226,25 +3618,30 @@ class Handler(BaseHTTPRequestHandler):
                 if level == "district" and not district:
                     raise ValueError("Choose a district.")
                 self.ensure_region_scope(user, region, district if level == "district" else "")
-                if "Partner" in user.get("roles", []) and "Debrief Viewer" not in user.get("roles", []) and "Superuser" not in user.get("roles", []):
-                    raise PermissionError("A Debrief Viewer role is required to download presentations.")
                 comparison_scoped, scoped, national_rows = scoped_debrief_data(
                     region, district if level == "district" else "")
                 allowed_ids = visible_report_ids(user)
                 comparison_scoped = [b for b in comparison_scoped if b["report"]["id"] in allowed_ids]
                 scoped = [b for b in scoped if b["report"]["id"] in allowed_ids]
-                comparison_scoped = [{**b, "rows": scope_rows(b["rows"], user)} for b in comparison_scoped]
-                scoped = [{**b, "rows": scope_rows(b["rows"], user)} for b in scoped]
+                comparison_scoped, scoped, national_rows = select_debrief_window(
+                    comparison_scoped, scoped, query.get("window_end", [""])[0].strip())
+                comparison_scoped = scope_bundles(comparison_scoped, user)
+                scoped = scope_bundles(scoped, user)
                 national_rows = scope_rows(national_rows, user)
                 latest = scoped[-1]["rows"] if scoped else []
                 if not latest:
                     raise ValueError("No data is available for that region or district.")
+                target = float(get_targets().get("daily_recording_rate_target", MAP_TARGET))
+                map_image = submission_debrief_choropleth_png(
+                    user, scoped[-1]["report"], level, region, district, target
+                )
                 content = make_debrief(level, region, district, scoped, national_rows,
                                        ROOT / "frontend" / "assets" / "statgate-logo.png",
-                                       float(get_targets().get("daily_recording_rate_target", 0.8)),
+                                       target,
                                        heatmap_bundles=scoped,
                                        comparison_bundles=comparison_scoped,
-                                       followups=followup_data().get("facilities", []))
+                                       followups=scope_rows(followup_data().get("facilities", []), user),
+                                       submission_choropleth_png=map_image)
                 filename = "statgate-" + re.sub(r"[^A-Za-z0-9_-]+", "-", f"{region}-{district}" if level == "district" else region).strip("-").lower() + "-debrief.pptx"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.presentationml.presentation")
@@ -2267,9 +3664,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(200, (ROOT / "frontend" / "access.js").read_bytes(), "text/javascript; charset=utf-8")
         elif path == "/rankings.js":
             self.send_bytes(200, (ROOT / "frontend" / "rankings.js").read_bytes(), "text/javascript; charset=utf-8")
+        elif path == "/choropleth.js":
+            self.send_bytes(200, (ROOT / "frontend" / "choropleth.js").read_bytes(), "text/javascript; charset=utf-8")
+        elif path == "/reconciliation.js":
+            self.send_bytes(200, (ROOT / "frontend" / "reconciliation.js").read_bytes(), "text/javascript; charset=utf-8")
         elif path == "/" or path == "/index.html":
             page = (ROOT / "frontend" / "index.html").read_bytes()
-            page = page.replace(b"</body>", b'<script src="/enhancements.js"></script><script src="/access.js"></script></body>')
+            page = page.replace(b"</body>", b'<script src="/reconciliation.js"></script><script src="/enhancements.js"></script><script src="/access.js"></script></body>')
             self.send_bytes(200, page, "text/html; charset=utf-8")
         else:
             self.send_error(404)
@@ -2306,9 +3707,91 @@ class Handler(BaseHTTPRequestHandler):
             cookie = SimpleCookie(); cookie.load(self.headers.get("Cookie", ""))
             if "statgate_session" in cookie:
                 marker = "%s" if DATABASE_URL else "?"
+                token_hash = hashlib.sha256(cookie["statgate_session"].value.encode()).hexdigest()
                 with db() as con:
-                    con.execute(f"DELETE FROM statgate_sessions WHERE token_hash={marker}", (hashlib.sha256(cookie["statgate_session"].value.encode()).hexdigest(),))
+                    row = con.execute(f"SELECT u.id,u.username FROM statgate_sessions s JOIN statgate_users u ON u.id=s.user_id WHERE s.token_hash={marker}", (token_hash,)).fetchone()
+                    con.execute(f"DELETE FROM statgate_sessions WHERE token_hash={marker}", (token_hash,))
+                if row:
+                    record_audit_event("user_logout", row["username"], {"user_id": row["id"]})
             self.send_json(200, {"ok": True}, {"Set-Cookie": "statgate_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
+            return
+        if path == "/api/billing/request":
+            try:
+                payload = self.read_json(16 * 1024)
+                plan_code = str(payload.get("plan_code") or "")
+                plan = BILLING_PLANS.get(plan_code)
+                method = str(payload.get("payment_method") or "").strip()
+                reference = str(payload.get("payment_reference") or "").strip()
+                if not plan:
+                    raise ValueError("Choose a valid monthly or yearly plan.")
+                if method not in ("MTN Mobile Money", "Airtel Money"):
+                    raise ValueError("Choose a supported payment method.")
+                if not 4 <= len(reference) <= 120:
+                    raise ValueError("Enter the payment transaction reference (4 to 120 characters).")
+                marker = "%s" if DATABASE_URL else "?"
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
+                with db() as con:
+                    pending = con.execute(f"SELECT id FROM statgate_payment_requests WHERE user_id={marker} AND status='pending'", (user["id"],)).fetchone()
+                    if pending:
+                        raise ValueError("You already have a payment request awaiting review.")
+                    cur = con.execute(f"INSERT INTO statgate_payment_requests(user_id,plan_code,amount_usd,amount_ugx,fx_rate,payment_method,payment_reference,status,created_at) VALUES({','.join([marker]*9)}) RETURNING id", (user["id"], plan_code, plan["amount_usd"], plan["amount_ugx"], BILLING_FX_RATE, method, reference, "pending", now))
+                    request_id = cur.fetchone()["id"]
+                record_audit_event("billing_payment_submitted", user["username"], {"payment_id": request_id, "plan": plan_code, "amount_ugx": plan["amount_ugx"]})
+                self.send_json(201, {"ok": True, "billing": billing_status(user)})
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(500, {"error": "Could not submit payment request: " + str(exc)})
+            return
+        if path == "/api/admin/billing-settings":
+            try:
+                self.require_superuser(user)
+                payload = self.read_json(16 * 1024)
+                marker = "%s" if DATABASE_URL else "?"
+                with db() as con:
+                    for key in ("mtn_collection_number", "airtel_collection_number"):
+                        value = re.sub(r"\s+", " ", str(payload.get(key) or "").strip())[:80]
+                        con.execute(f"INSERT INTO statgate_billing_settings(setting_key,setting_value) VALUES({marker},{marker}) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (key, value))
+                self.send_json(200, {"ok": True})
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            return
+        if path.startswith("/api/admin/billing/"):
+            try:
+                self.require_superuser(user)
+                request_id = int(path.rsplit("/", 1)[1])
+                payload = self.read_json(16 * 1024)
+                decision = str(payload.get("decision") or "")
+                if decision not in ("approve", "reject"):
+                    raise ValueError("Choose approve or reject.")
+                marker = "%s" if DATABASE_URL else "?"
+                now_dt = datetime.now().astimezone()
+                now = now_dt.isoformat(timespec="seconds")
+                with db() as con:
+                    payment = con.execute(f"SELECT * FROM statgate_payment_requests WHERE id={marker}", (request_id,)).fetchone()
+                    if not payment:
+                        self.send_json(404, {"error": "Payment request not found."}); return
+                    if payment["status"] != "pending":
+                        raise ValueError("This payment request has already been reviewed.")
+                    con.execute(f"UPDATE statgate_payment_requests SET status={marker},reviewed_at={marker},reviewed_by={marker} WHERE id={marker}", ("approved" if decision == "approve" else "rejected", now, user["id"], request_id))
+                    if decision == "approve":
+                        current = con.execute(f"SELECT ends_at FROM statgate_subscriptions WHERE user_id={marker} AND status='active' AND ends_at>{marker} ORDER BY ends_at DESC LIMIT 1", (payment["user_id"], now)).fetchone()
+                        try:
+                            starts = max(now_dt, datetime.fromisoformat(current["ends_at"])) if current else now_dt
+                        except ValueError:
+                            starts = now_dt
+                        ends = subscription_end(starts, payment["plan_code"]).isoformat(timespec="seconds")
+                        con.execute(f"INSERT INTO statgate_subscriptions(user_id,plan_code,status,amount_usd,amount_ugx,fx_rate,started_at,ends_at,payment_id,created_at) VALUES({','.join([marker]*10)})", (payment["user_id"], payment["plan_code"], "active", payment["amount_usd"], payment["amount_ugx"], payment["fx_rate"], starts.isoformat(timespec="seconds"), ends, request_id, now))
+                record_audit_event("billing_payment_" + decision, str(request_id), {"user_id": payment["user_id"], "reviewed_by": user["username"]})
+                self.send_json(200, {"ok": True})
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
+            except (ValueError, IndexError) as exc:
+                self.send_json(400, {"error": str(exc) or "Invalid payment request."})
+            except Exception as exc:
+                self.send_json(500, {"error": "Could not review payment: " + str(exc)})
             return
         if path.startswith("/api/admin/") and not self.user_can_admin(user):
             self.send_json(403, {"error": "You do not have access to user administration."}); return
@@ -2342,18 +3825,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/admin/reports/") and path.endswith("/permissions"):
             try:
                 self.require_superuser(user)
-                report_id = int(path.split("/")[4]); payload = self.read_json(32 * 1024)
-                rules = []
-                for role in payload.get("roles", []):
-                    if role in ROLE_NAMES: rules.append(("role", role))
-                for group in payload.get("groups", []): rules.append(("group", str(group)))
-                for region in payload.get("regions", []): rules.append(("region", str(region)))
-                marker = "%s" if DATABASE_URL else "?"
-                with db() as con:
-                    con.execute(f"DELETE FROM statgate_report_permissions WHERE report_id={marker}", (report_id,))
-                    for kind, value in rules:
-                        con.execute(f"INSERT INTO statgate_report_permissions(report_id,permission_type,permission_value) VALUES({','.join([marker]*3)})", (report_id, kind, value))
-                self.send_json(200, {"ok": True})
+                self.send_json(410, {"error": "Per-report visibility rules have been removed. All authenticated users can view all reports."})
             except PermissionError as exc: self.send_json(403, {"error": str(exc)})
             except (ValueError, IndexError) as exc: self.send_json(400, {"error": "Invalid report permission request."})
             return
@@ -2365,6 +3837,39 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Settings update is empty or larger than 16 KB.")
                 payload = json.loads(self.rfile.read(size))
                 self.send_json(200, update_target(payload))
+            except PermissionError as exc:
+                self.send_json(403, {"error": str(exc)})
+            except (ValueError, json.JSONDecodeError) as exc:
+                self.send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(500, {"error": str(exc)})
+            return
+        if path == "/api/reconciliation/dropoff-cause":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if size < 1 or size > 16 * 1024:
+                    raise ValueError("Cause update is empty or too large.")
+                payload = json.loads(self.rfile.read(size))
+                facility = str(payload.get("facility") or "").strip()
+                region = str(payload.get("region") or "").strip()
+                district = str(payload.get("district") or "").strip()
+                cause = str(payload.get("cause") or "").strip()
+                cause_table = next(table for table in reconciliation_spec()["tables"] if table["id"] == "dropoff_followup")
+                allowed_causes = set(cause_table["root_cause_values"])
+                if not facility or not region or not district or cause not in allowed_causes:
+                    raise ValueError("Choose a facility, location, and valid root cause.")
+                marker = "%s" if DATABASE_URL else "?"
+                updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                with db() as con:
+                    con.execute(f"""INSERT INTO statgate_dropoff_causes
+                        (facility,region,district,cause,updated_by,updated_at) VALUES({','.join([marker]*6)})
+                        ON CONFLICT(facility,region,district) DO UPDATE SET cause=excluded.cause,
+                        updated_by=excluded.updated_by,updated_at=excluded.updated_at""",
+                        (facility, region, district, cause, user.get("username", ""), updated_at))
+                record_audit_event("dropoff_cause_updated", facility,
+                    {"region": region, "district": district, "cause": cause, "updated_by": user.get("username", "")})
+                self.send_json(200, {"facility": facility, "region": region, "district": district,
+                    "cause": cause, "updated_by": user.get("username", ""), "updated_at": updated_at})
             except (ValueError, json.JSONDecodeError) as exc:
                 self.send_json(400, {"error": str(exc)})
             except Exception as exc:
@@ -2372,15 +3877,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/actions":
             try:
-                if "Partner" in user.get("roles", []) and "Superuser" not in user.get("roles", []):
-                    raise PermissionError("Partner accounts have read-only access.")
                 size = int(self.headers.get("Content-Length", "0"))
                 if size < 1 or size > 16 * 1024:
                     raise ValueError("Action update is empty or larger than 16 KB.")
                 payload = json.loads(self.rfile.read(size))
                 if not isinstance(payload, dict):
                     raise ValueError("Action update must be a JSON object.")
-                self.ensure_region_scope(user, payload.get("region", ""), payload.get("district", ""), "capture")
+                self.ensure_facility_scope(user, payload.get("region", ""), payload.get("district", ""), payload.get("facility", ""), "capture")
                 self.send_json(200, update_followup_action(payload))
             except PermissionError as exc:
                 self.send_json(403, {"error": str(exc)})
@@ -2413,24 +3916,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             replace = parse_qs(urlparse(self.path).query).get("replace", ["0"])[0] == "1"
             report_id = save_report(filename, start, end, records, replace=replace, source_hash=source_hash,
-                        quality=quality, period_source=metadata["period_source"])
+                        quality=quality, period_source=metadata["period_source"], source_content=content)
             sync_org_units()
             multipart_fields = getattr(self, "upload_fields", {})
-            if multipart_fields:
-                marker = "%s" if DATABASE_URL else "?"
-                with db() as con:
-                    con.execute(f"DELETE FROM statgate_report_permissions WHERE report_id={marker}", (report_id,))
-                    for role in multipart_fields.get("roles", []):
-                        if role in ROLE_NAMES:
-                            con.execute(f"INSERT INTO statgate_report_permissions(report_id,permission_type,permission_value) VALUES({','.join([marker]*3)})", (report_id, "role", role))
-                    for region in multipart_fields.get("regions", []):
-                        con.execute(f"INSERT INTO statgate_report_permissions(report_id,permission_type,permission_value) VALUES({','.join([marker]*3)})", (report_id, "region", region))
-                    for group in multipart_fields.get("groups", []):
-                        con.execute(f"INSERT INTO statgate_report_permissions(report_id,permission_type,permission_value) VALUES({','.join([marker]*3)})", (report_id, "group", group))
             self.send_json(200, report_data())
         except ReportConflict as exc:
             self.send_json(409, {"error": "A report already exists for this reporting window.",
                                  "existing": {"name": exc.report["name"], "window": exc.report["window"]}})
+        except PermissionError as exc:
+            self.send_json(403, {"error": str(exc)})
         except (StopIteration, ValueError, zipfile.BadZipFile, ET.ParseError, KeyError) as exc:
             self.send_json(400, {"error": str(exc) or "No Excel file was attached."})
 
@@ -2441,6 +3935,9 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     init_db()
     seed_database()
+    sync_report_files()
+    sync_report_sources()
+    sync_master_facilities()
     sync_org_units()
     mode = "PostgreSQL" if DATABASE_URL else f"local SQLite preview ({PREVIEW_DB.relative_to(ROOT)})"
     print(f"StatGate running at http://127.0.0.1:{PORT} ({mode})")

@@ -1,0 +1,28 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Start StatGate server",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"backend/app.py"
+			],
+			"isBackground": true,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Start StatGate server unbuffered",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"-u",
+				"backend/app.py"
+			],
+			"isBackground": true,
+			"problemMatcher": [],
+			"group": "build"
+		}
+	]
+}

@@ -16,6 +16,8 @@ from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.util import Inches, Pt
 
+from choropleth import build_choropleth_payload, choropleth_png
+
 W, H = 13.333, 7.5
 NAVY = "1E3A5F"
 BLUE = "276696"
@@ -818,7 +820,9 @@ def add_action_plan(slide, rows, scope_name):
 
 
 def make_debrief(level, region, district, bundles, national_rows, logo_path, target=0.8,
-                 heatmap_bundles=None, comparison_bundles=None, followups=None):
+                 heatmap_bundles=None, comparison_bundles=None, followups=None,
+                 master_facilities=None, administrative_boundaries=None,
+                 boundary_metadata=None, submission_choropleth_png=None):
     if not bundles:
         raise ValueError("No reporting history is available for this area.")
     if not any(b["report"].get("comparison_policy") for b in bundles):
@@ -931,6 +935,41 @@ def make_debrief(level, region, district, bundles, national_rows, logo_path, tar
                 peers.setdefault(row.get("district", "Unknown"), []).append(row)
         ranked = sorted(((name, summary(rows)) for name, rows in peers.items()), key=lambda item: (-item[1]["active_share"], item[0].casefold()))
         page = add_district_ranking_pages(prs, region, ranked, area_label, report_end, page)
+
+    if submission_choropleth_png is None:
+        boundary_layers = administrative_boundaries or {}
+        payload = build_choropleth_payload(
+            report_rows=latest_rows,
+            area_catalog_rows=latest_rows,
+            district_features=boundary_layers.get(2, []),
+            level=level,
+            metric="active_share",
+            report_window=str(latest_bundle["report"].get("window") or report_end),
+            window_end=str(latest_bundle["report"].get("window_end") or ""),
+            region_filter=region,
+            district_filter=district if level == "district" else "",
+            target=target,
+            boundary_metadata=boundary_metadata,
+        )
+        submission_choropleth_png = choropleth_png(
+            payload, width=3000, height=1426
+        )
+    slide = new_slide(
+        prs,
+        f"{area_label}: Submission-Grade Choropleth",
+        f"Active facility share by {level}; green indicates the {target:.1%} target.",
+        area_label,
+        report_end,
+        page + 1,
+    )
+    slide.shapes.add_picture(
+        BytesIO(submission_choropleth_png),
+        Inches(0.8),
+        Inches(1.54),
+        width=Inches(11.72),
+        height=Inches(5.57),
+    )
+    page += 1
 
     # Regional brief includes all districts; district brief includes its selected district.
     if level == "region":

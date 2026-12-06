@@ -1,4 +1,6 @@
+import csv
 import gzip
+import hashlib
 import json
 import sys
 import tempfile
@@ -10,6 +12,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
+from unittest.mock import patch
 
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches
@@ -375,6 +378,100 @@ class StatGateDataTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_source_archive_keeps_selected_and_alternate_workbooks(self):
+        canonical = b"canonical workbook bytes"
+        alternate = b"alternate workbook bytes"
+        report_row = {
+            "source_row": 1, "facility": "Example Clinic", "region": "North", "district": "One",
+            "status": "Active", "raw_status": "Active", "history_matchable": True,
+        }
+        with tempfile.TemporaryDirectory() as source_dir:
+            source_path = Path(source_dir)
+            (source_path / "canonical.xlsx").write_bytes(canonical)
+            (source_path / "alternate.xlsx").write_bytes(alternate)
+            with patch.object(app, "REPORT_DIR", source_path), \
+                    patch.object(app, "parse_xlsx", return_value=(
+                        "2026-01-01", "2026-01-07", [report_row], {"period_source": "Overview sheet"})):
+                app.save_report(
+                    "canonical.xlsx", "2026-01-01", "2026-01-07", [report_row],
+                    source_hash=hashlib.sha256(canonical).hexdigest(),
+                    period_source="Overview sheet", source_content=canonical,
+                )
+                app.sync_report_sources()
+
+        with app.db() as con:
+            sources = [dict(row) for row in con.execute(
+                "SELECT name,is_selected,import_status,source_bytes FROM statgate_report_sources ORDER BY name"
+            )]
+            row_count = con.execute("SELECT COUNT(*) AS n FROM statgate_report_source_rows").fetchone()["n"]
+
+        self.assertEqual([source["name"] for source in sources], ["alternate.xlsx", "canonical.xlsx"])
+        self.assertEqual(sources[0]["import_status"], "alternate_source")
+        self.assertFalse(sources[0]["is_selected"])
+        self.assertEqual(bytes(sources[0]["source_bytes"]), alternate)
+        self.assertEqual(sources[1]["import_status"], "selected")
+        self.assertTrue(sources[1]["is_selected"])
+        self.assertEqual(bytes(sources[1]["source_bytes"]), canonical)
+        self.assertEqual(row_count, 2)
+
+    def test_master_facility_reference_is_loaded_from_database(self):
+        master_path = Path(self.temp_dir.name) / "master-facility-list.csv"
+        row = {column: "" for column in app.MASTER_FACILITY_COLUMNS}
+        row.update({
+            "nhfr_identifier": "100", "facility_name": "Example Health Centre",
+            "short_name": "Example HC", "region": "North", "district": "One District",
+            "latitude": "1.25", "longitude": "32.5",
+        })
+        with master_path.open("w", encoding="utf-8", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=app.MASTER_FACILITY_COLUMNS)
+            writer.writeheader()
+            writer.writerow(row)
+
+        with patch.object(app, "MASTER_FACILITY_FILE", master_path):
+            app.sync_master_facilities()
+            master_rows = app.database_master_facilities()
+
+        self.assertEqual(len(master_rows), 1)
+        self.assertEqual(master_rows[0]["facility_name"], "Example Health Centre")
+        self.assertEqual(master_rows[0]["latitude"], "1.25")
+        with app.db() as con:
+            source = con.execute(
+                "SELECT source_sha256,source_bytes FROM statgate_reference_files"
+            ).fetchone()
+        self.assertEqual(
+            source["source_sha256"],
+            hashlib.sha256(master_path.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(bytes(source["source_bytes"]), master_path.read_bytes())
+
+    def test_administrative_boundaries_are_archived_in_reference_database(self):
+        layers = {
+            1: [{
+                "type": "Feature", "id": "UG1",
+                "properties": {"level": 1, "name": "Northern"},
+                "geometry": {"type": "Polygon", "coordinates": [[[32, 1], [33, 1], [32, 1]]]},
+            }],
+            2: [], 3: [], 4: [],
+        }
+        source_bytes = b"validated boundary archive"
+        with patch.object(app, "parse_boundary_archive", return_value=layers):
+            stored = app.import_administrative_boundaries(source_bytes)
+            saved_layers, metadata = app.database_administrative_boundaries()
+
+        self.assertFalse(stored["already_imported"])
+        self.assertEqual(saved_layers[1][0]["properties"]["name"], "Northern")
+        self.assertEqual(metadata["boundary_vintage"], app.BOUNDARY_VINTAGE)
+        with app.db() as con:
+            source = con.execute(
+                "SELECT source_bytes,license FROM statgate_boundary_sources"
+            ).fetchone()
+            boundary_count = con.execute(
+                "SELECT COUNT(*) AS n FROM statgate_administrative_boundaries"
+            ).fetchone()["n"]
+        self.assertEqual(bytes(source["source_bytes"]), source_bytes)
+        self.assertEqual(source["license"], app.BOUNDARY_LICENSE)
+        self.assertEqual(boundary_count, 1)
 
     def test_exact_duplicates_and_incomplete_rows_are_quarantined_not_deleted(self):
         complete = {
